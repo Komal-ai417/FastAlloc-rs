@@ -72,6 +72,22 @@ mod linux_mremap {
     }
 }
 
+// The mremap fast paths (below) recycle address ranges through the kernel:
+// one thread's free returns a span to the OS while another thread's
+// mremap(MREMAP_MAYMOVE) may land on the very same virtual addresses. That
+// ownership transfer is invisible to ThreadSanitizer (it intercepts
+// mmap/munmap, not mremap), so the shadow of the old owner's header read
+// conflicts with the new owner's header write and TSan reports a data race
+// on memory that no two threads actually share. The copy path is
+// semantically identical, so the sanitizer CI job (which sets
+// FASTALLOC_UNDER_TSAN=1, like the two tests that cap their work under TSan)
+// takes it instead.
+#[cfg(target_os = "linux")]
+fn mremap_fast_paths_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FASTALLOC_UNDER_TSAN").is_none())
+}
+
 #[inline]
 fn effective_page_size() -> usize {
     // Queries the system page size at runtime for page-aligned allocation
@@ -1209,7 +1225,7 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
             let mut shrunk_in_place = false;
             #[cfg(all(target_os = "linux", not(feature = "winva-emulation")))]
             {
-                if os_memory::is_pool_backed(base) {
+                if os_memory::is_pool_backed(base) || !mremap_fast_paths_enabled() {
                     debug_keep_span(ptr, new_size, span_usable);
                     return ptr; // pooled: keep span
                 }
@@ -1295,8 +1311,10 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
                 // mapping in place into bump space the pool will hand out
                 // again later (overlap hazard), or move it (leaving a hole in
                 // the chunk). The copy path is safe for both; spans > 2 MB
-                // are never pooled and keep the zero-copy fast path.
-                if !os_memory::is_pool_backed(header.cast::<u8>()) {
+                // are never pooled and keep the zero-copy fast path. The
+                // mremap fast paths are also skipped under FASTALLOC_UNDER_TSAN
+                // (see mremap_fast_paths_enabled).
+                if !os_memory::is_pool_backed(header.cast::<u8>()) && mremap_fast_paths_enabled() {
                     // The old-size argument is the pre-captured 'old_span',
                     // NOT a re-read of header->alloc_size: a successful
                     // MAYMOVE unmaps the old range, so the old header is gone
