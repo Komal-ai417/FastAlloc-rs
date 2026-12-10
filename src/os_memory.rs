@@ -508,9 +508,9 @@ mod winva {
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 if (*self.ptr.add(mid)).base < r.base {
-                    lo = mid + 1
+                    lo = mid + 1;
                 } else {
-                    hi = mid
+                    hi = mid;
                 }
             }
             // shift right
@@ -531,9 +531,9 @@ mod winva {
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 if (*self.ptr.add(mid)).base <= ptr {
-                    lo = mid + 1
+                    lo = mid + 1;
                 } else {
-                    hi = mid
+                    hi = mid;
                 }
             }
             if lo == 0 {
