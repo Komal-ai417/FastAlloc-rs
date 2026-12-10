@@ -203,7 +203,7 @@ equivalent of that integration is `#[global_allocator]`:
 ## Audit suites (file-for-file)
 
 | C++ file | Rust file | cases |
-|---|---|
+|---|---|---|
 | `audit/test_audit_functional.cpp` | `tests/test_audit_functional.rs` | 15 |
 | `audit/test_audit_property.cpp` | `tests/test_audit_property.rs` | 6 |
 | `audit/test_audit_differential.cpp` | `tests/test_audit_differential.rs` | 31 |
