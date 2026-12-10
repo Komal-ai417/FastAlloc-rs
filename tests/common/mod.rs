@@ -87,7 +87,8 @@ pub unsafe fn verify(p: *const c_void, n: usize, seed: usize) -> bool {
 
 // ---------------------------------------------------------------------------
 // errno, read the way the platform keeps it (the library sets it via the
-// same location).
+// same location: __errno_location on POSIX, the CRT's _errno slot on
+// Windows, which _set_errno writes too).
 // ---------------------------------------------------------------------------
 #[cfg(unix)]
 pub fn errno() -> i32 {
@@ -96,7 +97,10 @@ pub fn errno() -> i32 {
 
 #[cfg(windows)]
 pub fn errno() -> i32 {
-    unsafe { *libc::_errno() }
+    extern "system" {
+        fn _errno() -> *mut core::ffi::c_int;
+    }
+    unsafe { *_errno() }
 }
 
 /// Set errno the way the platform keeps it (hygiene before a probe whose
@@ -108,7 +112,10 @@ pub fn set_errno(v: i32) {
 
 #[cfg(windows)]
 pub fn set_errno(v: i32) {
-    unsafe { *libc::_errno() = v }
+    extern "system" {
+        fn _set_errno(value: i32);
+    }
+    unsafe { _set_errno(v) }
 }
 
 /// A per-binary lock that serializes the audit tests inside one test

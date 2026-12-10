@@ -298,6 +298,16 @@ fn rss_kb() -> usize {
 
 #[test]
 fn rss_returns_after_churn_and_purge() {
+    // Under -Zsanitizer=thread the sanitizer's shadow keeps bookkeeping
+    // resident for every page the churn has touched, so the after-free /
+    // after-purge RSS floor this test measures is meaningless there (the C++
+    // suite skips its RSS case under that sanitizer the same way). The
+    // sanitizer CI job sets FASTALLOC_UNDER_TSAN=1; cfg(sanitize) is
+    // nightly-only, so the guard is an env var.
+    if std::env::var_os("FASTALLOC_UNDER_TSAN").is_some() {
+        eprintln!("[rss] skipped: running under ThreadSanitizer");
+        return;
+    }
     let _g = LOCK.lock();
     unsafe {
         let rss0 = rss_kb();

@@ -119,9 +119,16 @@ fn thread_sweep(nthreads: usize, ops_per_thread: usize, max_size: usize, tag: &s
 #[test]
 fn thread_count_sweep_1_to_128() {
     let _g = LOCK.lock();
-    // (The C++ suite caps the sweep at 64 threads under TSan; the Rust
-    // builds run uninstrumented, so the full sweep runs.)
-    for n in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+    // (The C++ suite caps the sweep at 64 threads under TSan - the sanitizer's
+    // shadow keeps every touched page resident, and 128 instrumented threads
+    // are heavy on any box. cfg(sanitize) is nightly-only, so the sanitizer
+    // CI job sets FASTALLOC_UNDER_TSAN=1 instead.)
+    let counts: &[usize] = if std::env::var_os("FASTALLOC_UNDER_TSAN").is_some() {
+        &[1, 2, 4, 8, 16, 32, 64]
+    } else {
+        &[1, 2, 4, 8, 16, 32, 64, 128]
+    };
+    for &n in counts {
         assert!(thread_sweep(n, 2000, 8176, "mixed"), "threads={n}");
     }
 }
