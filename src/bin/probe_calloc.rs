@@ -15,6 +15,22 @@
 use core::ffi::c_void;
 use fastalloc::{fast_calloc, fast_free, fast_malloc};
 
+// The C library's errno location: these probes assert ENOMEM/EINVAL through
+// it, and the library sets it through the same location on every platform
+// (see set_errno in fast_alloc.rs).
+#[cfg(unix)]
+fn c_errno() -> *mut core::ffi::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(windows)]
+fn c_errno() -> *mut core::ffi::c_int {
+    extern "system" {
+        fn _errno() -> *mut core::ffi::c_int;
+    }
+    unsafe { _errno() }
+}
+
 unsafe fn refused(p: *mut c_void, err: i32) -> bool {
     p.is_null() && err == libc::ENOMEM
 }
@@ -28,12 +44,12 @@ fn main() {
         for d in [
             0usize, 1, 15, 16, 17, 4094, 4095, 4096, 4110, 4111, 4112, 4127, 5000,
         ] {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let p = fast_malloc(max - d);
-            if !refused(p, *libc::__errno_location()) {
+            if !refused(p, *c_errno()) {
                 println!(
                     "FAIL: fast_malloc(SIZE_MAX-{d}) returned {p:p} with errno {}",
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
                 if !p.is_null() {
@@ -46,12 +62,12 @@ fn main() {
         let products: [(usize, usize); 4] =
             [(3, (max / 3) + 1), (1, max), (max, max), (2, (max / 2) + 1)];
         for (a, b) in products {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let p = fast_calloc(a, b);
-            if !refused(p, *libc::__errno_location()) {
+            if !refused(p, *c_errno()) {
                 println!(
                     "FAIL: fast_calloc({a}, {b}) returned {p:p} with errno {}",
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
                 if !p.is_null() {
@@ -61,7 +77,7 @@ fn main() {
         }
 
         // Zero-operand forms: two distinct pointers that can be freed.
-        *libc::__errno_location() = 0;
+        *c_errno() = 0;
         let z1 = fast_calloc(0, 512) as *mut u8;
         let z2 = fast_calloc(512, 0) as *mut u8;
         if z1.is_null() || z2.is_null() || z1 == z2 {

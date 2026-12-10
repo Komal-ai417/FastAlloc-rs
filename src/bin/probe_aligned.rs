@@ -14,6 +14,22 @@
 use core::ffi::c_void;
 use fastalloc::{fast_aligned_alloc, fast_free, fast_realloc};
 
+// The C library's errno location: these probes assert ENOMEM/EINVAL through
+// it, and the library sets it through the same location on every platform
+// (see set_errno in fast_alloc.rs).
+#[cfg(unix)]
+fn c_errno() -> *mut core::ffi::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(windows)]
+fn c_errno() -> *mut core::ffi::c_int {
+    extern "system" {
+        fn _errno() -> *mut core::ffi::c_int;
+    }
+    unsafe { _errno() }
+}
+
 fn main() {
     let max = usize::MAX;
     let mut failures = 0u32;
@@ -29,7 +45,7 @@ fn main() {
             max - 4128,
             max - 4129,
         ] {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let p = fast_aligned_alloc(4096, sz);
             if !p.is_null() {
                 println!(
@@ -38,11 +54,11 @@ fn main() {
                 );
                 failures += 1;
                 fast_free(p);
-            } else if *libc::__errno_location() != libc::ENOMEM {
+            } else if *c_errno() != libc::ENOMEM {
                 println!(
                     "FAIL: aligned_alloc(4096, SIZE_MAX-{}) failed with errno {}, not ENOMEM",
                     max - sz,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }
@@ -77,7 +93,7 @@ fn main() {
         for i in 0..4096usize {
             *a.add(i) = (i * 7) as u8;
         }
-        *libc::__errno_location() = 0;
+        *c_errno() = 0;
         let r = fast_realloc(a as *mut c_void, max - 100);
         if !r.is_null() {
             println!("FAIL: realloc(aligned 4096, SIZE_MAX-100) returned {r:p}");
@@ -86,10 +102,10 @@ fn main() {
                 fast_free(r);
             }
         } else {
-            if *libc::__errno_location() != libc::ENOMEM {
+            if *c_errno() != libc::ENOMEM {
                 println!(
                     "FAIL: realloc(aligned 4096, SIZE_MAX-100) failed with errno {}, not ENOMEM",
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }
@@ -108,16 +124,16 @@ fn main() {
 
         // Alignments outside the supported range are refused with EINVAL.
         for alignment in [0usize, 3, 48, 8192] {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let p = fast_aligned_alloc(alignment, 64);
             if !p.is_null() {
                 println!("FAIL: aligned_alloc({alignment}, 64) returned {p:p}");
                 failures += 1;
                 fast_free(p);
-            } else if *libc::__errno_location() != libc::EINVAL {
+            } else if *c_errno() != libc::EINVAL {
                 println!(
                     "FAIL: aligned_alloc({alignment}, 64) failed with errno {}, not EINVAL",
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }

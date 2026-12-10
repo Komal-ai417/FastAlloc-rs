@@ -12,6 +12,22 @@
 use core::ffi::c_void;
 use fastalloc::{fast_calloc, fast_free, fast_malloc, fast_realloc};
 
+// The C library's errno location: these probes assert ENOMEM/EINVAL through
+// it, and the library sets it through the same location on every platform
+// (see set_errno in fast_alloc.rs).
+#[cfg(unix)]
+fn c_errno() -> *mut core::ffi::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(windows)]
+fn c_errno() -> *mut core::ffi::c_int {
+    extern "system" {
+        fn _errno() -> *mut core::ffi::c_int;
+    }
+    unsafe { _errno() }
+}
+
 unsafe fn refused(p: *mut c_void, err: i32) -> bool {
     p.is_null() && err == libc::ENOMEM
 }
@@ -28,13 +44,13 @@ fn main() {
             std::process::exit(1);
         }
         for n in [max, max - 1, max - 4096, max - 8176, max - 8177] {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let r = fast_realloc(p, n);
-            if !refused(r, *libc::__errno_location()) {
+            if !refused(r, *c_errno()) {
                 println!(
                     "FAIL: realloc(small, SIZE_MAX-{}) returned {r:p} with errno {}",
                     max - n,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
                 if !r.is_null() && r != p {
@@ -61,13 +77,13 @@ fn main() {
                 println!("SETUP-FAIL: cannot allocate 1MiB");
                 std::process::exit(1);
             }
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let r = fast_realloc(big, n);
-            if !refused(r, *libc::__errno_location()) {
+            if !refused(r, *c_errno()) {
                 println!(
                     "FAIL: realloc(large, SIZE_MAX-{}) returned {r:p} with errno {}",
                     max - n,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
                 if !r.is_null() && r != big {
@@ -83,32 +99,32 @@ fn main() {
 
         // The other entry points.
         for n in [max, max - 1, max - 4111] {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let m = fast_malloc(n);
-            if !refused(m, *libc::__errno_location()) {
+            if !refused(m, *c_errno()) {
                 println!(
                     "FAIL: fast_malloc(SIZE_MAX-{}) returned {m:p} with errno {}",
                     max - n,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let c = fast_calloc(max, max);
-            if !refused(c, *libc::__errno_location()) {
+            if !refused(c, *c_errno()) {
                 println!(
                     "FAIL: fast_calloc(SIZE_MAX, SIZE_MAX) returned {c:p} with errno {}",
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let z = fast_realloc(core::ptr::null_mut(), n);
-            if !refused(z, *libc::__errno_location()) {
+            if !refused(z, *c_errno()) {
                 println!(
                     "FAIL: realloc(nullptr, SIZE_MAX-{}) returned {z:p} with errno {}",
                     max - n,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }

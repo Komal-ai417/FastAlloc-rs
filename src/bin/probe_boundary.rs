@@ -15,6 +15,22 @@
 use core::ffi::c_void;
 use fastalloc::{fast_free, fast_malloc, fast_realloc};
 
+// The C library's errno location: these probes assert ENOMEM/EINVAL through
+// it, and the library sets it through the same location on every platform
+// (see set_errno in fast_alloc.rs).
+#[cfg(unix)]
+fn c_errno() -> *mut core::ffi::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(windows)]
+fn c_errno() -> *mut core::ffi::c_int {
+    extern "system" {
+        fn _errno() -> *mut core::ffi::c_int;
+    }
+    unsafe { _errno() }
+}
+
 const K_OLD_SIZE: usize = 1 << 20;
 
 fn pattern_at(i: usize) -> u8 {
@@ -63,7 +79,7 @@ fn main() {
             max - (1 << 20), // below it
         ];
         for n in sizes {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let r = fast_realloc(p as *mut c_void, n);
             if !r.is_null() {
                 println!("FAIL: realloc(1MiB, SIZE_MAX-{}) returned {r:p}", max - n);
@@ -74,11 +90,11 @@ fn main() {
                 old_live = false;
                 break;
             }
-            if *libc::__errno_location() != libc::ENOMEM {
+            if *c_errno() != libc::ENOMEM {
                 println!(
                     "FAIL: realloc(1MiB, SIZE_MAX-{}) failed with errno {}, not ENOMEM",
                     max - n,
-                    *libc::__errno_location()
+                    *c_errno()
                 );
                 failures += 1;
             }
@@ -99,7 +115,7 @@ fn main() {
         }
 
         for n in sizes {
-            *libc::__errno_location() = 0;
+            *c_errno() = 0;
             let m = fast_malloc(n);
             if !m.is_null() {
                 println!("FAIL: fast_malloc(SIZE_MAX-{}) returned {m:p}", max - n);
