@@ -77,14 +77,19 @@ impl Fa {
     unsafe fn aligned_alloc(&self, alignment: usize, n: usize) -> *mut c_void {
         if self.fast {
             fast_aligned_alloc(alignment, n)
-        } else if cfg!(unix) {
-            // glibc's aligned_alloc pairs with plain free.
-            libc::aligned_alloc(alignment, n)
         } else {
-            // MSVC has no C11 aligned_alloc; use the Rust system allocator
-            // (freed by free_aligned below with the same Layout).
-            let n = if n == 0 { 1 } else { n };
-            std::alloc::alloc(Layout::from_size_align(n, alignment).unwrap()) as *mut c_void
+            #[cfg(unix)]
+            {
+                // glibc's aligned_alloc pairs with plain free.
+                libc::aligned_alloc(alignment, n)
+            }
+            #[cfg(not(unix))]
+            {
+                // MSVC has no C11 aligned_alloc; use the Rust system allocator
+                // (freed by free_aligned below with the same Layout).
+                let n = if n == 0 { 1 } else { n };
+                std::alloc::alloc(Layout::from_size_align(n, alignment).unwrap()) as *mut c_void
+            }
         }
     }
 

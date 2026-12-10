@@ -44,10 +44,48 @@ fn rss_now() -> usize {
     0
 }
 fn rss_peak() -> usize {
-    unsafe {
-        let mut usage: libc::rusage = core::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        (usage.ru_maxrss as usize) * 1024
+    #[cfg(unix)]
+    {
+        unsafe {
+            let mut usage: libc::rusage = core::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+            (usage.ru_maxrss as usize) * 1024
+        }
+    }
+    #[cfg(windows)]
+    {
+        // ru_maxrss analog: the process working-set peak, the same quantity
+        // the C++ benchmark reports on Windows.
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        unsafe {
+            let mut pmc: ProcessMemoryCounters = core::mem::zeroed();
+            pmc.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                pmc.peak_working_set_size
+            } else {
+                0
+            }
+        }
     }
 }
 fn mb(b: usize) -> f64 {
@@ -234,10 +272,15 @@ fn main() {
     if p.fast {
         fastalloc::fast_alloc_purge_thread_cache();
         fastalloc::fast_alloc_purge();
-    } else if cfg!(all(unix, target_env = "gnu")) {
+    } else {
+        // glibc-only: give the libc arenas back to the OS (no equivalent in
+        // other libcs or on Windows).
+        #[cfg(all(unix, target_env = "gnu"))]
         unsafe {
             libc::malloc_trim(0);
         }
+        #[cfg(not(all(unix, target_env = "gnu")))]
+        let _ = ();
     }
     println!(
         "--- {} | retained after purge: {:.1}MB, peak: {:.1}MB, bad tags: {} ---",
