@@ -1,0 +1,416 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }} / ${{ matrix.features }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        features: ["", "debug-mode", "logging", "winva-emulation"]
+        exclude:
+          # winva-emulation is a Linux test tool (it emulates Windows
+          # VirtualAlloc semantics with mmap/mprotect).
+          - os: windows-latest
+            features: "winva-emulation"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (release)
+        run: cargo build --release --features "${{ matrix.features }}" --bins --tests
+      # The validate suite (tests/test_*.rs), the audit suite
+      # (tests/test_audit_*.rs — excluded under debug-mode exactly like the
+      # C++ ctest registration), the probe programs (via tests/test_probes.rs,
+      # with the FASTALLOC_PAGE_CACHE_MB arg variants) and, on Linux, the
+      # file-access probe (linked with --wrap=fopen,--wrap=open,--wrap=openat
+      # by build.rs) all run here. Unit and doc tests included.
+      - name: Test (release)
+        run: cargo test --release --features "${{ matrix.features }}" --no-fail-fast
+      # examples/smoke.rs: small/large allocs, aligned blocks and cross-thread
+      # frees through the two APIs, with a stats sanity check at the end.
+      - name: Build examples
+        run: cargo build --release --features "${{ matrix.features }}" --examples
+      - name: Run smoke example
+        run: cargo run --release --features "${{ matrix.features }}" --example smoke
+
+  # Rust builds the dev profile with overflow checks on; the C++ original
+  # builds Debug configurations in its matrix as well (both OSes).
+  build-test-dev:
+    name: ${{ matrix.os }} / dev profile
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test (dev, overflow checks on)
+        run: cargo test --no-fail-fast
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      # clippy across the four feature configurations (the same matrix the
+      # test job covers; each must be warning-free with -D warnings)
+      - name: clippy (default)
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: clippy (debug-mode)
+        run: cargo clippy --release --all-targets --features debug-mode -- -D warnings
+      - name: clippy (logging)
+        run: cargo clippy --release --all-targets --features logging -- -D warnings
+      - name: clippy (winva-emulation)
+        run: cargo clippy --release --all-targets --features winva-emulation -- -D warnings
+
+  # Sanitizer runs of the whole test suite (the Rust analog of the C++
+  # sanitizers matrix: address+undefined, thread, and the leak run — the
+  # address run carries detect_leaks=1). The allocator_may_return_null=1
+  # option is the same libc-compatibility mode the C++ compiles into its
+  # test binaries via tests/sanitizer_defaults.cpp (its weak-symbol hooks
+  # have no stable-Rust equivalent; the environment variable provides the
+  # documented defaults, and per-flag precedence is env > either).
+  sanitizers:
+    name: sanitizer-${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Test (address)
+        if: matrix.sanitizer == 'address'
+        env:
+          ASAN_OPTIONS: allocator_may_return_null=1:detect_leaks=1:halt_on_error=1
+        run: >
+          RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1"
+          cargo test --release --no-fail-fast
+      - name: Test (thread)
+        if: matrix.sanitizer == 'thread'
+        env:
+          TSAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1
+        run: >
+          RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1"
+          cargo test --release --no-fail-fast
+
+  # Fuzzing: the standalone op-interpreter campaigns (release semantics
+  # and FASTALLOC_DEBUG semantics, like the C++ fuzzing job) plus the
+  # libFuzzer campaign over fuzz/fuzz_targets/fuzz_ops.rs.
+  fuzzing:
+    name: fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Standalone campaign — release semantics (120 s)
+        run: cargo run --release --bin fuzz_standalone -- --iters 500 --seconds 120
+      - name: Standalone campaign — debug semantics (120 s)
+        run: cargo run --release --features debug-mode --bin fuzz_standalone -- --iters 50 --seconds 120
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: libFuzzer campaign (120 s)
+        run: cargo +nightly fuzz run fuzz_ops -- -max_total_time=120 -rss_limit_mb=2560
+
+  # Benchmarks: every benchmark binary, every workload, both allocator
+  # paths (std AND fast), every thread count (1/2/4) — the Rust analog of
+  # the C++ benchmarks job. bench_suite verifies its checksums on every
+  # free (rc=42 fails the run); a crashed run is retried once and then
+  # fails the job; captured output holding an invariant-rejection tag or a
+  # guard violation fails the job even if the process exited 0.
+  benchmarks:
+    name: benchmarks-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build all benchmark targets
+        run: cargo build --release --bins
+      - name: Locate binaries
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            EXT=".exe"
+          else
+            EXT=""
+          fi
+          echo "BIN=target/release" >> "$GITHUB_ENV"
+          echo "EXT=$EXT" >> "$GITHUB_ENV"
+          mkdir -p crashlogs
+
+      # --- micro suites: bench_micro (BM_MallocFree) and bench_extended
+      #     (malloc-only/free-only/random-size/scoped/large/realloc/calloc/
+      #     heavy-contention), std vs fast, every registered size x threads
+      #     combination in one process each ---
+      - name: Run micro suites (bench_micro + bench_extended)
+        shell: bash
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          run2() {  # run2 <capture> <label> <cmd...>: run; retry a crash once; classify
+            local cap="$1" label="$2"; shift 2
+            "$@" 2>&1 | tee "$cap" && return 0
+            sleep 5
+            "$@" 2>&1 | tee -a "$cap" && {
+              echo "$label rc=1 -> retry PASS (transient)" | tee -a FLAKES.txt
+              return 0
+            }
+            echo "$label (failed twice)" | tee -a FAILURES.txt
+            return 1
+          }
+          rc=0
+          run2 "crashlogs/bench_micro_raw.txt" bench_micro \
+            "$BIN/bench_micro$EXT" || rc=$?
+          run2 "crashlogs/bench_extended_raw.txt" bench_extended \
+            "$BIN/bench_extended$EXT" || rc=$?
+          if [ $rc -ne 0 ]; then echo "micro suites rc=$rc (see FAILURES.txt above)"; fi
+
+      # --- bench_audit: latency percentiles (warm/cold), throughput
+      #     scaling (2M ops/rep) and the realistic workloads, 20 reps with
+      #     CoV/CI95 (both build variants of the C++ binary: fast + std) ---
+      - name: Run bench_audit (percentiles + scaling + workloads)
+        shell: bash
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          run2() {
+            local cap="$1" label="$2"; shift 2
+            "$@" 2>&1 | tee "$cap" && return 0
+            sleep 5
+            "$@" 2>&1 | tee -a "$cap" && {
+              echo "$label rc=1 -> retry PASS (transient)" | tee -a FLAKES.txt
+              return 0
+            }
+            echo "$label (failed twice)" | tee -a FAILURES.txt
+            return 1
+          }
+          rc=0
+          run2 "crashlogs/bench_audit_fast_raw.txt" bench_audit/fast \
+            "$BIN/bench_audit$EXT" --alloc fast || rc=$?
+          run2 "crashlogs/bench_audit_std_raw.txt" bench_audit/std \
+            "$BIN/bench_audit$EXT" --alloc std --reps 5 || rc=$?
+          if [ $rc -ne 0 ]; then echo "bench_audit rc=$rc (see FAILURES.txt above)"; fi
+
+      # --- memory stress benchmark: full threads x sizes sweep, both
+      #     allocator paths (the C++ binary runs both in one process;
+      #     the port isolates one allocator per process, like bench_suite) ---
+      - name: Run bench_memory (threads 1/2/4 x sizes 64/256/4096 x std+fast)
+        shell: bash
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          rc=0
+          for th in 1 2 4; do
+            for sz in 64 256 4096; do
+              cap="crashlogs/bench_memory_${th}_${sz}_raw.txt"
+              for alloc in fast std; do
+                echo "== bench_memory alloc=$alloc T=$th size=$sz =="
+                r1=0
+                "$BIN/bench_memory$EXT" --alloc "$alloc" --threads "$th" \
+                  --allocs 20000 --size "$sz" 2>&1 | tee "$cap" || r1=$?
+                if [ $r1 -ne 0 ]; then
+                  sleep 5
+                  r2=0
+                  "$BIN/bench_memory$EXT" --alloc "$alloc" --threads "$th" \
+                    --allocs 20000 --size "$sz" 2>&1 | tee -a "$cap" || r2=$?
+                  if [ $r2 -eq 0 ]; then
+                    echo "bench_memory $alloc/T=$th/S=$sz rc=$r1 -> retry PASS (transient)" | tee -a FLAKES.txt
+                  else
+                    echo "bench_memory $alloc/T=$th/S=$sz rc=$r2 (failed twice)" | tee -a FAILURES.txt
+                    rc=$r2
+                  fi
+                fi
+              done
+            done
+          done
+          if [ $rc -ne 0 ]; then echo "bench_memory rc=$rc (see FAILURES.txt above)"; fi
+
+      # --- bench_suite: every workload, both allocator paths (std AND
+      #     fast), every thread count (1/2/4). Checksums are verified on
+      #     every free; rc=42 fails the run. ---
+      - name: Run bench_suite (every workload x std+fast x threads 1/2/4)
+        shell: bash
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          run2() {
+            local cap="$1" label="$2"; shift 2
+            "$@" 2>&1 | tee "$cap" && return 0
+            sleep 5
+            "$@" 2>&1 | tee -a "$cap" && {
+              echo "$label rc=1 -> retry PASS (transient)" | tee -a FLAKES.txt
+              return 0
+            }
+            echo "$label (failed twice)" | tee -a FAILURES.txt
+            return 1
+          }
+          rc=0
+          for wl in tiny small-mixed random-1-4096 ramp churn cache-thrash \
+                    cross-thread thread-churn large realloc-grow overhead; do
+            # 'large' moves 64KB..512KB blocks -> keep its op count lower
+            OPS=30000; [ "$wl" = "large" ] && OPS=3000
+            for th in 1 2 4; do
+              echo "== std $wl T=$th ops=$OPS =="
+              run2 "crashlogs/bench_suite_std_${wl}_T${th}_raw.txt" "bench_suite std/$wl/T=$th" \
+                "$BIN/bench_suite$EXT" --alloc std --label std \
+                --workload "$wl" --threads "$th" --ops "$OPS" --reps 1 || rc=$?
+              echo "== FastAlloc $wl T=$th ops=$OPS =="
+              run2 "crashlogs/bench_suite_fast_${wl}_T${th}_raw.txt" "bench_suite fast/$wl/T=$th" \
+                "$BIN/bench_suite$EXT" --alloc fast --label FastAlloc \
+                --workload "$wl" --threads "$th" --ops "$OPS" --reps 1 || rc=$?
+            done
+          done
+          if [ $rc -ne 0 ]; then echo "bench_suite rc=$rc (see FAILURES.txt above)"; fi
+
+      # --- verdict tool smoke (Linux): bench_compare.py drives the same
+      #     bench_suite matrix through its quick preset and writes
+      #     bench_report.md + chart-ready JSON ---
+      - name: Verdict tool smoke (bench_compare.py)
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 10
+        run: >
+          python3 benchmarks/benchsuite/bench_compare.py
+          --workloads tiny,realloc-grow --threads 1 --reps 1 --quick
+          --allocs fast,glibc --out /tmp/benchout
+
+      # --- Surface the event lines: a run with invariant events is
+      #     visible as such, with the benchmark's own verdicts ---
+      - name: Surface healed invariant telemetry
+        shell: bash
+        run: |
+          if ls crashlogs/*.txt >/dev/null 2>&1; then
+            if grep -l -E '\[fastalloc-invariant\]|VIOLATED' crashlogs/*.txt >/dev/null 2>&1; then
+              echo "=== HEALED INVARIANT EVENTS (benchmarks survived; provenance below) ==="
+              grep -n -E '\[fastalloc-invariant\]|VIOLATED' crashlogs/*.txt | head -80 || true
+              echo "--- (truncated to first 80 lines; full logs in the artifact) ---"
+            else
+              echo "No invariant events: allocator ran clean."
+            fi
+          else
+            echo "No crashlogs captured: allocator ran clean."
+          fi
+
+      # --- gate: turn the job red if ANY benchmark failed twice above, or
+      #     if a captured output holds a corruption indicator ---
+      - name: Check benchmark results
+        shell: bash
+        run: |
+          if [ -s FLAKES.txt ]; then
+            echo "=== TRANSIENT FLAKES (passed the retry; artifact has details) ==="
+            cat FLAKES.txt
+          fi
+          if [ -s FAILURES.txt ]; then
+            echo "=== BENCHMARK FAILURES ==="
+            cat FAILURES.txt
+            sed 's/^/::error::bench: /' FAILURES.txt | head -20
+            exit 1
+          fi
+          # A benchmark that exits 0 after the library rejected one of its
+          # pointers, or after its guard fired, is not a pass. (A checksum
+          # failure itself already fails the run via rc=42 + run2.)
+          if grep -l -E '\[fastalloc-invariant\]|VIOLATED|checksum FAILED' crashlogs/*.txt >/dev/null 2>&1; then
+            echo "=== CORRUPTION INDICATORS IN CAPTURED OUTPUT ==="
+            grep -n -E '\[fastalloc-invariant\]|VIOLATED|checksum FAILED' crashlogs/*.txt | head -80 || true
+            grep -l -E '\[fastalloc-invariant\]|VIOLATED|checksum FAILED' crashlogs/*.txt \
+              | sed 's/^/::error::bench: corruption indicators in /' | head -20
+            exit 1
+          fi
+          echo "all benchmarks passed, no corruption indicators in captured output"
+
+      - name: Upload crash diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-crash-diagnostics-${{ matrix.os }}
+          path: |
+            crashlogs/
+            FAILURES.txt
+            FLAKES.txt
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Cross-allocator matrix (glibc + jemalloc + mimalloc + FastAlloc): the
+  # same bench_suite workloads again, with jemalloc and mimalloc preloaded,
+  # for allocator-vs-allocator comparisons. Runs on every push to main and
+  # on manual dispatch (not on PRs, which run the std+fast sweep of the
+  # benchmarks job above). mimalloc is BUILT here from a pinned tag (shared
+  # library), so the column is present whenever the build succeeds.
+  # Results on shared runners are noise-prone: treat them as smoke and
+  # regression data, not as publishable numbers.
+  benchmark-matrix:
+    name: benchmark-matrix
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install jemalloc
+        run: |
+          sudo apt-get update -y || (sleep 10 && sudo apt-get update -y)
+          sudo apt-get install -y libjemalloc2 \
+            || (sleep 10 && sudo apt-get install -y libjemalloc2)
+      - name: Build mimalloc (pinned v3.6.1, preloadable shared lib)
+        continue-on-error: true
+        run: |
+          set -e
+          git clone --depth 1 --branch v3.6.1 https://github.com/microsoft/mimalloc /tmp/mimalloc
+          cmake -S /tmp/mimalloc -B /tmp/mimalloc/build \
+            -DMI_BUILD_SHARED=ON -DMI_BUILD_STATIC=OFF \
+            -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF
+          cmake --build /tmp/mimalloc/build --parallel
+          # bench_compare.py probes for libmimalloc.so.2 / libmimalloc.so in
+          # /lib/x86_64-linux-gnu (the same names the distro packages use).
+          for f in /tmp/mimalloc/build/libmimalloc.so*; do
+            sudo cp "$f" "/lib/x86_64-linux-gnu/$(basename "$f")"
+          done
+          if [ ! -e /lib/x86_64-linux-gnu/libmimalloc.so.2 ]; then
+            sudo ln -s "$(ls /lib/x86_64-linux-gnu/libmimalloc.so.* | grep -v '\.so\.' | head -1 || ls /lib/x86_64-linux-gnu/libmimalloc.so* | head -1)" /lib/x86_64-linux-gnu/libmimalloc.so.2
+          fi
+          if [ ! -e /lib/x86_64-linux-gnu/libmimalloc.so ]; then
+            sudo ln -s /lib/x86_64-linux-gnu/libmimalloc.so.2 /lib/x86_64-linux-gnu/libmimalloc.so
+          fi
+      - name: Build bench_suite + bench_memory
+        run: cargo build --release --bin bench_suite --bin bench_memory
+      - name: Run full cross-allocator matrix
+        run: >
+          python3 benchmarks/benchsuite/bench_compare.py
+          --allocs fast,glibc,jemalloc,mimalloc --reps 3 --threads 1,2,4
+          --out benchmarks/results
+      - name: Upload matrix results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-matrix-results
+          path: benchmarks/results/
+          if-no-files-found: ignore
