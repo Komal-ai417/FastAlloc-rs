@@ -15,7 +15,7 @@ fn lock_oom() -> MutexGuard<'static, ()> {
 }
 
 #[test]
-fncountdown_decrements_and_recovers() {
+fn countdown_decrements_and_recovers() {
     let _oom_guard = lock_oom();
     set_oom_countdown(3);
     assert_eq!(get_oom_countdown(), 3);
