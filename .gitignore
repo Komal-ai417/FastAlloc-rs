@@ -1,0 +1,26 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# fuzz (cargo-fuzz artifacts)
+fuzz/corpus
+fuzz/artifacts
+fuzz/coverage
+fuzz/target
+fuzz/Cargo.lock
+
+# benchmark results
+benchmarks/results/
+results/
+bench_report.md
+bench_report_data.json
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

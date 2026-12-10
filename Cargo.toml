@@ -1,0 +1,43 @@
+[package]
+name = "fastalloc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "FastAlloc-rs: a high-performance, thread-safe memory allocator — a faithful Rust port of the C++ FastAlloc project"
+license = "MIT"
+repository = "https://github.com/Komal-ai417/FastAlloc-rs"
+readme = "README.md"
+keywords = ["allocator", "memory", "malloc", "performance", "concurrency"]
+categories = ["memory-management", "no-std"]
+
+[features]
+default = []
+# FASTALLOC_DEBUG equivalent: canaries, red zones, poisoning, allocation
+# registry (double-free / invalid-free / leak detection), runtime asserts.
+debug-mode = ["logging"]
+# FASTALLOC_LOGGING equivalent: level-gated event logging to stderr.
+logging = []
+# FASTALLOC_WINVA_EMULATION equivalent (Linux test tool): runs the Windows
+# reservation-registry code path with mmap simulating VirtualAlloc semantics.
+winva-emulation = ["logging"]
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# errno assertions of the OOM suite (RefusedAllocationReportsErrno port)
+libc = "0.2"
+
+# ---------------------------------------------------------------------------
+# Test seams (mirror of the C++ tests/test_hooks.h) cost nothing until used;
+# they are compiled into every build.
+# ---------------------------------------------------------------------------
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = false
+
+[profile.bench]
+opt-level = 3
