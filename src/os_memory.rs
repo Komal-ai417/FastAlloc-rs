@@ -40,8 +40,8 @@ pub fn page_size() -> usize {
     *PAGE.get_or_init(|| {
         #[cfg(windows)]
         unsafe {
-            let mut info = SystemInfo::zeroed();
-            GetSystemInfo(&mut info);
+            let mut info: winva::SystemInfo = core::mem::zeroed();
+            winva::GetSystemInfo(&mut info);
             let s = info.page_size as usize;
             if s > 0 {
                 s
@@ -73,7 +73,10 @@ static KEPT_HEADER_LOCK: AtomicBool = AtomicBool::new(false);
 fn release_kept_header_page(page: *mut u8) {
     #[cfg(windows)]
     unsafe {
-        VirtualFree(page.cast(), 0, MEM_RELEASE);
+        // VirtualFree(page, 0, MEM_RELEASE): the kept page was recommitted
+        // as its own one-page reservation (WinOps::recommit), so releasing it
+        // whole is exactly right.
+        winva::WinOps::release(page);
     }
     #[cfg(not(windows))]
     unsafe {
@@ -358,12 +361,12 @@ mod winva {
         }
     }
 
+    // The FLS/GetCurrentThreadId/_set_errno declarations in ffi are kept for
+    // parity with the C++ os layer; tls_cache.rs declares its own FLS FFI (it
+    // never reaches through this module), so only GetSystemInfo is
+    // re-exported - the page-size query above is the sole consumer.
     #[cfg(windows)]
-    pub use ffi::{
-        _set_errno as win_set_errno, FlsAlloc, FlsGetValue, FlsSetValue,
-        GetCurrentThreadId as win_current_thread_id, GetSystemInfo, SystemInfo, MEM_COMMIT,
-        MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
-    };
+    pub use ffi::GetSystemInfo;
 
     #[cfg(windows)]
     pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
@@ -505,9 +508,9 @@ mod winva {
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 if (*self.ptr.add(mid)).base < r.base {
-                    lo = mid + 1;
+                    lo = mid + 1
                 } else {
-                    hi = mid;
+                    hi = mid
                 }
             }
             // shift right
@@ -528,9 +531,9 @@ mod winva {
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 if (*self.ptr.add(mid)).base <= ptr {
-                    lo = mid + 1;
+                    lo = mid + 1
                 } else {
-                    hi = mid;
+                    hi = mid
                 }
             }
             if lo == 0 {
@@ -654,6 +657,8 @@ mod winva {
                 let r = &*g.ptr.add(idx);
                 (r.base, r.size)
             };
+            #[cfg(windows)]
+            let _ = size; // released whole: size only feeds munmap on POSIX
             #[cfg(windows)]
             WinOps::release(base);
             #[cfg(not(windows))]
