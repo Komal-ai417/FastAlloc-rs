@@ -15,10 +15,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[allow(unused_imports)] // several names are used only under `debug-mode`
 use crate::config::{
-    class_index_to_size, debug_pat, is_plausible_heap_ptr, is_plausible_user_ptr,
-    max_small_request, note_heap_mapping, request_to_class, usable_size, LargeAllocHeader,
-    ALIGNMENT, K_HIGHEST_USER_OBJECT_ADDRESS, K_LARGE_LIVE_MAGIC, K_LOWEST_MAPPED_ADDRESS,
-    MAX_ALIGNMENT, NUM_SIZE_CLASSES, USER_OFFSET,
+    class_index_to_size, debug_pat, forget_heap_mapping, is_plausible_heap_ptr,
+    is_plausible_user_ptr, is_recorded_user_ptr, max_small_request, note_heap_mapping,
+    request_to_class, usable_size, LargeAllocHeader, ALIGNMENT, K_HIGHEST_USER_OBJECT_ADDRESS,
+    K_LARGE_LIVE_MAGIC, K_LOWEST_MAPPED_ADDRESS, MAX_ALIGNMENT, NUM_SIZE_CLASSES, USER_OFFSET,
 };
 #[allow(unused_imports)] // Violation / ViolationInfo are used only under `debug-mode`
 use crate::debug_aid::{stats, LogLevel, Violation, ViolationInfo};
@@ -177,9 +177,9 @@ fn report_outside_allocator_memory(ptr: *mut c_void) {
     if report_once(&REPORTED) {
         let _ = writeln!(
             std::io::stderr(),
-            "[fastalloc-invariant] free of non-plausible pointer {:p} (outside the address \
-             range of the allocator's memory, or not 16-byte aligned; never a FastAlloc \
-             block). Pointer dropped, allocator state protected.",
+            "[fastalloc-invariant] free of non-plausible pointer {:p} (in no page the \
+             allocator holds, or not 16-byte aligned; never a FastAlloc block). Pointer \
+             dropped, allocator state protected.",
             ptr
         );
     }
@@ -377,21 +377,8 @@ mod debug_hooks {
     ) -> crate::debug_aid::AllocRecord {
         let mut rec = None;
         if !crate::debug_aid::registry().erase(user, &mut rec) {
-            // Not a live allocation. Classify exactly: a pointer inside a
-            // span the allocator still holds is a double free (the freed
-            // block sits in a slab); a pointer into the program's own
-            // memory - a thread stack, a static, or garbage that landed
-            // inside the address envelope because reservations and the
-            // program's mappings interleave - was never a FastAlloc block
-            // and is an invalid free. The envelope check alone cannot tell
-            // these apart, so the span structures decide.
-            let kind = if crate::os_memory::owns_memory(user) {
-                Violation::DoubleFree
-            } else {
-                Violation::InvalidFree
-            };
             fatal_debug(
-                kind,
+                Violation::DoubleFree,
                 user,
                 0,
                 "fast_free: pointer is not live (double free or invalid free)",
@@ -444,21 +431,8 @@ mod debug_hooks {
     ) -> crate::debug_aid::AllocRecord {
         let mut rec = None;
         if !crate::debug_aid::registry().erase(user, &mut rec) {
-            // Same exact classification as the small path: span-owned (or
-            // a header whose liveness marker still stands - a cached span
-            // whose record was already erased) is a double free; anything
-            // else was never a FastAlloc block. The slab slot was already
-            // read to route here, so re-reading it through the header adds
-            // no new dereference.
-            let owned = crate::os_memory::owns_memory(user)
-                || (*header).slab as usize == debug_pat::LARGE_MAGIC as usize;
-            let kind = if owned {
-                Violation::DoubleFree
-            } else {
-                Violation::InvalidFree
-            };
             fatal_debug(
-                kind,
+                Violation::DoubleFree,
                 user,
                 0,
                 "fast_free: pointer is not live (double free or invalid free)",
@@ -545,8 +519,8 @@ unsafe fn debug_update_kept_large_span(ptr: *mut c_void, new_size: usize, span_u
     );
 }
 
-// Entry guard of the free and realloc paths for a pointer that cannot be a
-// user pointer (is_plausible_user_ptr). Such a pointer was never a block, so
+// Entry guard of the free and realloc paths for a pointer that is not the
+// allocator's (is_recorded_user_ptr). Such a pointer was never a block, so
 // nothing is read through it. Debug builds do not let every one of them pass
 // unnoticed: an aligned address in the range where the program's own objects
 // live is a stack or static object, an address at the edge of the allocator's
@@ -556,7 +530,7 @@ unsafe fn debug_update_kept_large_span(ptr: *mut c_void, new_size: usize, span_u
 #[inline]
 #[allow(unreachable_code)] // debug-mode FatalDebug is [[noreturn]]
 fn reject_outside_allocator_memory(where_: &str, ptr: *mut c_void) -> bool {
-    if is_plausible_user_ptr(ptr) {
+    if is_recorded_user_ptr(ptr) {
         return false;
     }
     #[cfg(feature = "debug-mode")]
@@ -828,17 +802,6 @@ pub unsafe fn fast_free(ptr: *mut c_void) {
     }
     #[cfg(not(feature = "debug-mode"))]
     {
-        // Weak plausibility only: the header names a slab-shaped address of
-        // a known class. The full slab-ownership validation (slab magic,
-        // block range) happens where the block reaches a slab - the batch
-        // flush of the thread cache (block_slab_usable) - which is also
-        // where a block whose header was corrupted after the fact is
-        // dropped; here the free is still accounted for, because the block
-        // was handed out and is being returned (the differential tests
-        // pin this: the accounting of a dropped corrupted block stays
-        // balanced). Nothing that fails the full validation can reach a
-        // slab free list, and the canary state check in
-        // deallocate_block rejects a block that is not live.
         if !is_plausible_heap_ptr(slab_field.cast())
             || ((*block).class_index as usize) >= NUM_SIZE_CLASSES
         {
@@ -978,17 +941,8 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
         // it.
         let mut live = None;
         if !crate::debug_aid::registry().erase(ptr, &mut live) {
-            // Exact classification, as in debug_on_free_small: span-owned
-            // memory is a double free / use after free; the program's own
-            // memory (a stack or static object that slipped past the
-            // address-envelope check) was never a FastAlloc block.
-            let kind = if crate::os_memory::owns_memory(ptr) {
-                Violation::DoubleFree
-            } else {
-                Violation::InvalidFree
-            };
             fatal_debug(
-                kind,
+                Violation::DoubleFree,
                 ptr,
                 0,
                 "fast_realloc: pointer is not live (double free or use after free)",
@@ -1277,6 +1231,11 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
                 }
                 // mremap shrink: releases the tail pages, never moves the base.
                 let released = (*header).alloc_size - needed;
+                // The tail is not the allocator's once mremap has unmapped it.
+                // It is recorded as gone before the call, because after it
+                // the pages may belong to anyone, and recorded back when the
+                // call fails.
+                forget_heap_mapping(base.add(needed).cast_const().cast(), released);
                 let shrunk = linux_mremap::mremap(base.cast(), (*header).alloc_size, needed, 0);
                 if shrunk != linux_mremap::map_failed() {
                     // shrunk == base for non-MAYMOVE calls.
@@ -1289,6 +1248,7 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
                     stats::count_large_free(0, released);
                     shrunk_in_place = true;
                 } else {
+                    note_heap_mapping(base.add(needed).cast_const().cast(), released);
                     debug_keep_span(ptr, new_size, span_usable);
                     return ptr; // keep the old span
                 }
@@ -1365,6 +1325,12 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
                     // NOT a re-read of header->alloc_size: a successful
                     // MAYMOVE unmaps the old range, so the old header is gone
                     // once the call returns and must not be read again.
+                    //
+                    // The old range is not the allocator's once mremap has
+                    // moved the span. It is recorded as gone before the call,
+                    // like the tail of a shrink; the range the span ends up
+                    // in is recorded back below.
+                    forget_heap_mapping(header.cast_const().cast(), old_span);
                     let grown = linux_mremap::mremap(
                         header.cast(),
                         old_span,
@@ -1405,7 +1371,9 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
                         }
                         return new_ptr.cast();
                     }
-                    // mremap failed: fall through to the copy path.
+                    // mremap failed: the span is still at the old address.
+                    // Fall through to the copy path.
+                    note_heap_mapping(header.cast_const().cast(), old_span);
                 }
             }
         } else {
@@ -1587,8 +1555,9 @@ pub struct FastAllocStats {
 }
 
 /// Returns a snapshot of allocator statistics. The calling thread's pending
-/// counters are flushed first. Counters of other threads are included as of
-/// their last flush.
+/// counters are flushed first; the counts the other thread caches have not
+/// published yet are included through their pending mirrors, so an operation
+/// completed before this call is never missing from the snapshot.
 pub fn fast_alloc_stats() -> FastAllocStats {
     unsafe {
         TlsCache::flush_stats(tls());

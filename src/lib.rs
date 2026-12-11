@@ -160,8 +160,8 @@ pub mod instrumentation {
 /// fast_alloc_config.h, exposed for tests and diagnostics).
 pub mod plausibility {
     pub use crate::config::{
-        heap_address_ceiling, heap_address_floor, is_plausible_heap_ptr, is_plausible_user_ptr,
-        note_heap_mapping,
+        forget_heap_mapping, heap_address_ceiling, heap_address_floor, is_plausible_heap_ptr,
+        is_plausible_user_ptr, is_recorded_user_ptr, note_heap_mapping,
     };
 }
 

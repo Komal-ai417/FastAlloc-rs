@@ -3,10 +3,11 @@
 //! Configuration constants, size-class math, the heap address range and the
 //! plausibility predicates, the large-allocation header, and the debug
 //! pattern values. Only the language changes; every constant and every
-//! algorithm matches the C++ original.
+//! algorithm matches the C++ original, apart from one addition of the port:
+//! the record of the pages the allocator holds (recorded heap pages, below).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // Configuration constants for the allocator ---------------------------------
 // Kept for header parity with the C++ (the runtime queries the real page
@@ -208,6 +209,156 @@ pub fn note_heap_mapping(base: *const c_void, size: usize) {
             Err(cur) => seen = cur,
         }
     }
+    mark_heap_pages(begin, size, true);
+}
+
+// ============================================================================
+// Recorded heap pages
+// ============================================================================
+// The range above also covers every mapping that lies between two of the
+// allocator's own ones: thread stacks, libraries, the C library's heap. A
+// pointer into one of them passes is_plausible_user_ptr although no block can
+// live there, and the free path would read a block header through it. The
+// table below records, per 4 KiB page, which pages the allocator holds. It is
+// a two-level bitmap: HEAP_PAGE_REGIONS has one entry per 4 GiB of address
+// space and names the bitmap of that region, one bit per page. The bitmaps
+// come from a fixed pool, so recording never allocates. A page the table
+// cannot judge counts as the allocator's and the range decides alone, as it
+// did before the table existed: that is so above 48 bits of address, and in
+// regions without a bitmap once the pool is used up.
+// (Not part of the C++ original; see PORTING_NOTES.md.)
+const K_HEAP_PAGE_SHIFT: u32 = 12; // 4 KiB: the smallest page an operating system hands out
+const K_HEAP_REGION_PAGES: usize = 1 << 20; // 4 GiB / 4 KiB
+const K_HEAP_REGION_WORDS: usize = K_HEAP_REGION_PAGES / 64;
+const K_HEAP_REGION_ENTRIES: usize = 1 << 16; // one per 4 GiB below 2^48
+const K_HEAP_REGION_BITMAPS: usize = 8; // a ninth 4 GiB region is judged by range
+
+struct HeapPageBitmap {
+    words: [AtomicU64; K_HEAP_REGION_WORDS],
+}
+
+// Region entry: 0 while the region has no bitmap, otherwise the bitmap's
+// number plus one.
+static HEAP_PAGE_REGIONS: [AtomicUsize; K_HEAP_REGION_ENTRIES] =
+    [const { AtomicUsize::new(0) }; K_HEAP_REGION_ENTRIES];
+static HEAP_PAGE_BITMAPS: [HeapPageBitmap; K_HEAP_REGION_BITMAPS] = [const {
+    HeapPageBitmap {
+        words: [const { AtomicU64::new(0) }; K_HEAP_REGION_WORDS],
+    }
+}; K_HEAP_REGION_BITMAPS];
+// Bitmaps handed out so far. It passes the size of the pool once a region
+// could not be recorded, which is what tells a lookup that an unrecorded
+// region may hold allocator memory.
+static HEAP_PAGE_BITMAPS_USED: AtomicUsize = AtomicUsize::new(0);
+// Held only while a region that has no bitmap yet is given one.
+static HEAP_PAGE_BITMAP_LOCK: AtomicBool = AtomicBool::new(false);
+
+// The bitmap of the 4 GiB region `region`, or None when the pool is used up
+// and the region has none.
+fn heap_page_bitmap(region: usize) -> Option<&'static HeapPageBitmap> {
+    if region >= K_HEAP_REGION_ENTRIES {
+        return None;
+    }
+    let slot = HEAP_PAGE_REGIONS[region].load(Ordering::Acquire);
+    if slot != 0 {
+        return Some(&HEAP_PAGE_BITMAPS[slot - 1]);
+    }
+    // First mapping in this region. Threads mapping into it at the same time
+    // take its bitmap one after the other, so that the region ends up with
+    // exactly one.
+    let mut spins = 0u32;
+    while HEAP_PAGE_BITMAP_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        spins += 1;
+        if spins > 64 {
+            std::thread::yield_now();
+            spins = 0;
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    let slot = HEAP_PAGE_REGIONS[region].load(Ordering::Acquire);
+    let bitmap = match slot {
+        0 => {
+            let claimed = HEAP_PAGE_BITMAPS_USED.fetch_add(1, Ordering::Relaxed);
+            if claimed < K_HEAP_REGION_BITMAPS {
+                HEAP_PAGE_REGIONS[region].store(claimed + 1, Ordering::Release);
+                Some(&HEAP_PAGE_BITMAPS[claimed])
+            } else {
+                None
+            }
+        }
+        slot => Some(&HEAP_PAGE_BITMAPS[slot - 1]),
+    };
+    HEAP_PAGE_BITMAP_LOCK.store(false, Ordering::Release);
+    bitmap
+}
+
+// Sets or clears the bit of every 4 KiB page that overlaps
+// [begin, begin + size).
+fn mark_heap_pages(begin: usize, size: usize, set: bool) {
+    let Some(end) = begin.checked_add(size) else {
+        return;
+    };
+    if end <= begin {
+        return;
+    }
+    let mut page = begin >> K_HEAP_PAGE_SHIFT;
+    let last = (end - 1) >> K_HEAP_PAGE_SHIFT;
+    while page <= last {
+        let region = page / K_HEAP_REGION_PAGES;
+        let stop = last.min((region + 1) * K_HEAP_REGION_PAGES - 1);
+        if let Some(bitmap) = heap_page_bitmap(region) {
+            let first = page & (K_HEAP_REGION_PAGES - 1);
+            let last = stop & (K_HEAP_REGION_PAGES - 1);
+            let first_mask = !0u64 << (first & 63);
+            let last_mask = !0u64 >> (63 - (last & 63));
+            let first_word = first >> 6;
+            let last_word = last >> 6;
+            for (i, word) in bitmap.words[first_word..=last_word].iter().enumerate() {
+                let mut mask = !0u64;
+                if i == 0 {
+                    mask &= first_mask;
+                }
+                if first_word + i == last_word {
+                    mask &= last_mask;
+                }
+                if set {
+                    word.fetch_or(mask, Ordering::Relaxed);
+                } else {
+                    word.fetch_and(!mask, Ordering::Relaxed);
+                }
+            }
+        }
+        page = stop + 1;
+    }
+}
+
+// Whether the page holding `addr` is recorded as the allocator's.
+#[inline]
+fn heap_page_recorded(addr: usize) -> bool {
+    if addr >> 48 != 0 {
+        return true; // beyond the table's reach: the range decides
+    }
+    let slot = HEAP_PAGE_REGIONS[addr >> 32].load(Ordering::Acquire);
+    if slot == 0 {
+        return HEAP_PAGE_BITMAPS_USED.load(Ordering::Acquire) > K_HEAP_REGION_BITMAPS;
+    }
+    let page = (addr >> K_HEAP_PAGE_SHIFT) & (K_HEAP_REGION_PAGES - 1);
+    let bit = 1u64 << (page & 63);
+    HEAP_PAGE_BITMAPS[slot - 1].words[page >> 6].load(Ordering::Relaxed) & bit != 0
+}
+
+// Records that [base, base + size) went back to the operating system. A
+// pointer into it is not the allocator's from then on, unless the range is
+// mapped again later (note_heap_mapping). Called before the memory is
+// released: once it is, the operating system may hand the same pages to
+// anyone. The first page of a returned span is left out where os_memory
+// keeps it mapped as a zero page, so that stale pointers can still be judged.
+pub fn forget_heap_mapping(base: *const c_void, size: usize) {
+    mark_heap_pages(base as usize, size, false);
 }
 
 #[inline]
@@ -242,4 +393,19 @@ pub fn is_plausible_user_ptr(p: *const c_void) -> bool {
     v >= heap_address_floor().wrapping_add(USER_OFFSET)
         && v < heap_address_ceiling()
         && (v & 0xF) == 0
+}
+
+// Validates whether a pointer is the allocator's, page by page: it passes
+// is_plausible_user_ptr, and both it and the header USER_OFFSET bytes in
+// front of it lie in pages the allocator holds (recorded heap pages, above).
+// Nothing is read through a pointer that fails here, so it is the check in
+// front of every header read that a caller's pointer leads to.
+#[inline]
+pub fn is_recorded_user_ptr(p: *const c_void) -> bool {
+    if !is_plausible_user_ptr(p) {
+        return false;
+    }
+    let v = p as usize;
+    let header = v - USER_OFFSET;
+    heap_page_recorded(v) && (header >> 12 == v >> 12 || heap_page_recorded(header))
 }

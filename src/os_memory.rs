@@ -15,7 +15,10 @@
 //! span that was already given back, that read would hit unmapped memory and
 //! fault. The first page of every span released here therefore stays mapped
 //! as a fresh zero page - no resident memory until read - for the most
-//! recent KEPT_HEADER_PAGE_LIMIT releases.
+//! recent KEPT_HEADER_PAGE_LIMIT releases. The pages that do go back to the
+//! operating system are dropped from the allocator's recorded pages at the
+//! same time (config::forget_heap_mapping), so a pointer into them is
+//! rejected before anything is read through it.
 //!
 //! FASTALLOC_WINVA_EMULATION equivalent (cargo feature `winva-emulation`,
 //! Linux-only test tool): runs the exact reservation-registry code with
@@ -28,7 +31,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use crate::config::note_heap_mapping;
+use crate::config::{forget_heap_mapping, note_heap_mapping};
 
 pub const KEPT_HEADER_PAGE_LIMIT: usize = 1024;
 
@@ -71,6 +74,8 @@ static KEPT_HEADER_COUNT: AtomicUsize = AtomicUsize::new(0);
 static KEPT_HEADER_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn release_kept_header_page(page: *mut u8) {
+    // Not the allocator's once it is released.
+    forget_heap_mapping(page.cast_const().cast(), page_size());
     #[cfg(windows)]
     unsafe {
         // VirtualFree(page, 0, MEM_RELEASE): the kept page was recommitted
@@ -140,6 +145,9 @@ const WINVA_PATH: bool = false;
 unsafe fn return_span_keeping_header_page(ptr: *mut u8, size: usize) {
     let page = page_size();
     if size > page {
+        // Recorded as gone before the munmap: from then on the operating
+        // system may hand these pages to anyone.
+        forget_heap_mapping(ptr.add(page).cast_const().cast(), size - page);
         libc::munmap(ptr.add(page).cast::<c_void>(), size - page);
     }
     let p = libc::mmap(
@@ -657,8 +665,10 @@ mod winva {
                 let r = &*g.ptr.add(idx);
                 (r.base, r.size)
             };
-            #[cfg(windows)]
-            let _ = size; // released whole: size only feeds munmap on POSIX
+            // The whole reservation is released, so it is recorded as gone
+            // first: from then on the operating system may hand its pages to
+            // anyone. The first page is recorded back when it is kept.
+            forget_heap_mapping(base.cast_const().cast(), size);
             #[cfg(windows)]
             WinOps::release(base);
             #[cfg(not(windows))]
@@ -672,6 +682,7 @@ mod winva {
             // into the span can still be judged. Another allocation may have
             // taken the address in between; then the span is simply gone.
             if WinOps::recommit(base) {
+                note_heap_mapping(base.cast_const().cast(), page_size());
                 keep_header_page(base);
             }
         }
@@ -685,14 +696,6 @@ mod winva {
     }
     pub fn registry_decommit_range(ptr: *mut u8, size: usize) {
         Registry::decommit_range(ptr, size);
-    }
-    /// Whether 'ptr' lies inside a reservation that is still tracked (the
-    /// diagnostic-exact answer to "is this address ours?"). Used on
-    /// already-suspect paths only (never on the alloc/free fast paths),
-    /// because it takes the registry lock.
-    pub fn registry_contains(ptr: *mut u8) -> bool {
-        let g = REGISTRY.mu.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { g.find(ptr, 1).is_some() }
     }
 }
 
@@ -781,43 +784,6 @@ pub fn is_pool_backed(ptr: *mut u8) -> bool {
 #[cfg(any(windows, feature = "winva-emulation"))]
 pub fn is_pool_backed(_ptr: *mut u8) -> bool {
     false
-}
-
-/// Whether 'ptr' lies in a span the allocator currently holds: a live
-/// reservation on the winva path, a pool chunk or a kept header page on the
-/// other platforms. This is the diagnostic-exact answer to "is this
-/// address ours?"; unlike the address-envelope check (heap floor/ceiling)
-/// it can never be fooled by the program's own memory (thread stacks,
-/// statics) interleaving into the envelope, because it consults the span
-/// structures themselves. It takes a lock or scans the kept-page table, so
-/// it belongs on already-suspect paths (foreign-pointer classification),
-/// never on the alloc/free fast paths.
-pub fn owns_memory(ptr: *const core::ffi::c_void) -> bool {
-    if ptr.is_null() {
-        return false;
-    }
-    #[cfg(any(windows, feature = "winva-emulation"))]
-    {
-        winva::registry_contains(ptr as *mut u8)
-    }
-    #[cfg(not(any(windows, feature = "winva-emulation")))]
-    {
-        let p = ptr as *mut u8;
-        if span_pool::is_pool_backed(p) {
-            return true;
-        }
-        // A released span keeps its first page mapped (module doc): a
-        // dangling pointer landing there is still the allocator's own
-        // memory, not the program's.
-        let page = (p as usize) & !(page_size() - 1);
-        for slot in 0..KEPT_HEADER_PAGE_LIMIT {
-            let kept = KEPT_HEADER_PAGES[slot].load(Ordering::Relaxed);
-            if kept != 0 && kept == page {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 pub fn kept_page_limit() -> usize {

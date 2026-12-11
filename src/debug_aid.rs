@@ -6,8 +6,9 @@
 
 #![allow(dead_code)]
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 #[cfg(feature = "debug-mode")]
 use std::sync::Mutex;
 
@@ -167,6 +168,7 @@ mod logging_off {
 pub mod stats {
     use super::*;
     use crate::fast_alloc::FastAllocStats;
+    use std::sync::Mutex;
 
     static G_SMALL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
     static G_SMALL_FREES: AtomicUsize = AtomicUsize::new(0);
@@ -188,6 +190,194 @@ pub mod stats {
     static G_TLS_CREATED: AtomicUsize = AtomicUsize::new(0);
     static G_TLS_DESTROYED: AtomicUsize = AtomicUsize::new(0);
 
+    // Publication lock. The thread caches batch their counts and hand a
+    // batch over as several independent counter updates. A snapshot taken in
+    // the middle of such a hand-over reads the alloc counters without the
+    // free counters of the same batch, and the process-wide balance the
+    // callers assert on (allocs == frees once every block of a thread is
+    // released) is off by the batch. A batch is therefore published - and a
+    // snapshot reads the counters - under this lock. Single-counter updates
+    // need no lock: each is atomic by itself.
+    static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes one batch publication (see `TlsCache::flush_stats`) or one
+    /// consistent snapshot. The critical section only touches atomics, so it
+    /// is short and never re-enters the allocator.
+    pub fn lock_publication() -> std::sync::MutexGuard<'static, ()> {
+        PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ------------------------------------------------------------------
+    // Pending batches
+    //
+    // A batch that a thread cache has not published yet is the other half
+    // of a consistent snapshot. It stays unpublished until that thread calls
+    // fast_alloc_stats(), crosses the flush threshold or exits, and a thread
+    // that stops with frees pending (a worker that released its last blocks
+    // and is on its way out) would otherwise leave the process-wide balance
+    // short by exactly those frees until its exit destructor runs - which can
+    // be after another thread has already taken its snapshots.
+    //
+    // Every cache therefore owns one pending slot, a cache line that only
+    // its owning thread writes. Each counted operation mirrors the affected
+    // counters of the unpublished batch into the slot with a relaxed store
+    // (no read-modify-write: no contention on the allocation path), and a
+    // snapshot adds the mirrors of all slots to the published counters. A
+    // thread caught between two of the stores of one operation contributes
+    // that operation only partly, which is an allocation in flight.
+    // ------------------------------------------------------------------
+
+    /// Mirror of one thread cache's unpublished batch. Written only by the
+    /// owning thread, read by `snapshot`.
+    #[repr(C, align(64))]
+    pub struct PendingSlot {
+        small_allocs: AtomicUsize,
+        small_frees: AtomicUsize,
+        large_allocs: AtomicUsize,
+        large_frees: AtomicUsize,
+        reallocs: AtomicUsize,
+        // Allocated bytes minus freed bytes of the unpublished batch.
+        live_bytes: AtomicIsize,
+    }
+    const _: () = assert!(core::mem::size_of::<PendingSlot>() == 64);
+
+    impl PendingSlot {
+        const fn new() -> Self {
+            PendingSlot {
+                small_allocs: AtomicUsize::new(0),
+                small_frees: AtomicUsize::new(0),
+                large_allocs: AtomicUsize::new(0),
+                large_frees: AtomicUsize::new(0),
+                reallocs: AtomicUsize::new(0),
+                live_bytes: AtomicIsize::new(0),
+            }
+        }
+
+        #[inline]
+        pub fn store_small_alloc(&self, count: usize, live_bytes: isize) {
+            self.small_allocs.store(count, Ordering::Relaxed);
+            self.live_bytes.store(live_bytes, Ordering::Relaxed);
+        }
+        #[inline]
+        pub fn store_small_free(&self, count: usize, live_bytes: isize) {
+            self.small_frees.store(count, Ordering::Relaxed);
+            self.live_bytes.store(live_bytes, Ordering::Relaxed);
+        }
+        #[inline]
+        pub fn store_large_alloc(&self, count: usize, live_bytes: isize) {
+            self.large_allocs.store(count, Ordering::Relaxed);
+            self.live_bytes.store(live_bytes, Ordering::Relaxed);
+        }
+        #[inline]
+        pub fn store_large_free(&self, count: usize, live_bytes: isize) {
+            self.large_frees.store(count, Ordering::Relaxed);
+            self.live_bytes.store(live_bytes, Ordering::Relaxed);
+        }
+        #[inline]
+        pub fn store_realloc(&self, count: usize) {
+            self.reallocs.store(count, Ordering::Relaxed);
+        }
+
+        /// The batch was published (or the cache is being re-initialised):
+        /// the slot mirrors an empty batch.
+        pub fn clear(&self) {
+            self.small_allocs.store(0, Ordering::Relaxed);
+            self.small_frees.store(0, Ordering::Relaxed);
+            self.large_allocs.store(0, Ordering::Relaxed);
+            self.large_frees.store(0, Ordering::Relaxed);
+            self.reallocs.store(0, Ordering::Relaxed);
+            self.live_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    // The slots are a static array: a thread cache is created from inside
+    // the allocator, which must not allocate for it. A cache that finds no
+    // slot free publishes its batch on every operation instead, so its
+    // counts are never invisible either (see `TlsCache::count_small_alloc`).
+    const K_PENDING_SLOTS: usize = 1024;
+
+    static PENDING_SLOTS: [PendingSlot; K_PENDING_SLOTS] =
+        [const { PendingSlot::new() }; K_PENDING_SLOTS];
+
+    // Slots are handed out once per freshly mapped thread cache and returned
+    // when that cache's storage goes back to the OS.
+    struct SlotPool {
+        next_unused: usize,
+        free: [u16; K_PENDING_SLOTS],
+        free_len: usize,
+    }
+    // SAFETY: the pool is only accessed with SLOT_LOCK held.
+    struct SlotPoolCell(UnsafeCell<SlotPool>);
+    unsafe impl Sync for SlotPoolCell {}
+
+    static SLOT_LOCK: crate::global_heap::SpinLock = crate::global_heap::SpinLock::new();
+    static SLOT_POOL: SlotPoolCell = SlotPoolCell(UnsafeCell::new(SlotPool {
+        next_unused: 0,
+        free: [0; K_PENDING_SLOTS],
+        free_len: 0,
+    }));
+    // Slots below this index have been handed out at some point; a snapshot
+    // scans exactly those.
+    static PENDING_SLOTS_USED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Hands out the pending slot of a new thread cache. Returns null when
+    /// every slot is in use.
+    pub fn acquire_pending_slot() -> *mut PendingSlot {
+        unsafe {
+            SLOT_LOCK.acquire();
+            let pool = &mut *SLOT_POOL.0.get();
+            let index = if pool.free_len > 0 {
+                pool.free_len -= 1;
+                pool.free[pool.free_len] as usize
+            } else if pool.next_unused < K_PENDING_SLOTS {
+                let index = pool.next_unused;
+                pool.next_unused += 1;
+                index
+            } else {
+                SLOT_LOCK.release();
+                return core::ptr::null_mut();
+            };
+            SLOT_LOCK.release();
+            let mut used = PENDING_SLOTS_USED.load(Ordering::Relaxed);
+            while used < index + 1 {
+                match PENDING_SLOTS_USED.compare_exchange_weak(
+                    used,
+                    index + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => used = cur,
+                }
+            }
+            // SAFETY: a slot is handed out to one cache at a time, and only
+            // that cache accesses it, through its atomics.
+            core::ptr::addr_of!(PENDING_SLOTS[index]) as *mut PendingSlot
+        }
+    }
+
+    /// Returns a slot whose cache is gone. The slot is cleared first, so a
+    /// snapshot never reads a released batch.
+    ///
+    /// # Safety
+    /// `slot` must be a pointer obtained from `acquire_pending_slot` and not
+    /// handed back since; the caller must be its only user.
+    pub unsafe fn release_pending_slot(slot: *mut PendingSlot) {
+        if slot.is_null() {
+            return;
+        }
+        (*slot).clear();
+        let base = core::ptr::addr_of!(PENDING_SLOTS[0]) as usize;
+        let index = (slot as usize - base) / core::mem::size_of::<PendingSlot>();
+        SLOT_LOCK.acquire();
+        let pool = &mut *SLOT_POOL.0.get();
+        if pool.free_len < K_PENDING_SLOTS {
+            pool.free[pool.free_len] = index as u16;
+            pool.free_len += 1;
+        }
+        SLOT_LOCK.release();
+    }
+
     // Sanity ceiling for peak ratcheting: batched cross-thread flushes can
     // apply a free batch before the matching alloc batch lands, transiently
     // wrapping the running counters. A wrapped snapshot is ~SIZE_MAX and must
@@ -195,39 +385,45 @@ pub mod stats {
     // reading.
     const K_PEAK_SANITY_CEILING: usize = 1usize << 63;
 
+    /// Raises the peak counters to a live-set reading.
+    fn ratchet_peaks(blocks: usize, bytes: usize) {
+        if blocks < K_PEAK_SANITY_CEILING {
+            let mut peak = G_PEAK_LIVE_BLOCKS.load(Ordering::Relaxed);
+            while blocks > peak {
+                match G_PEAK_LIVE_BLOCKS.compare_exchange_weak(
+                    peak,
+                    blocks,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => peak = cur,
+                }
+            }
+        }
+        if bytes < K_PEAK_SANITY_CEILING {
+            let mut peak = G_PEAK_LIVE_BYTES.load(Ordering::Relaxed);
+            while bytes > peak {
+                match G_PEAK_LIVE_BYTES.compare_exchange_weak(
+                    peak,
+                    bytes,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => peak = cur,
+                }
+            }
+        }
+    }
+
     fn bump_live(n: u64, bytes: usize) {
         G_LIVE_BLOCKS.fetch_add(n as usize, Ordering::Relaxed);
         G_LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        let b = G_LIVE_BLOCKS.load(Ordering::Relaxed);
-        let by = G_LIVE_BYTES.load(Ordering::Relaxed);
-        if b < K_PEAK_SANITY_CEILING {
-            let mut pb = G_PEAK_LIVE_BLOCKS.load(Ordering::Relaxed);
-            while b > pb {
-                match G_PEAK_LIVE_BLOCKS.compare_exchange_weak(
-                    pb,
-                    b,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(cur) => pb = cur,
-                }
-            }
-        }
-        if by < K_PEAK_SANITY_CEILING {
-            let mut pby = G_PEAK_LIVE_BYTES.load(Ordering::Relaxed);
-            while by > pby {
-                match G_PEAK_LIVE_BYTES.compare_exchange_weak(
-                    pby,
-                    by,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(cur) => pby = cur,
-                }
-            }
-        }
+        ratchet_peaks(
+            G_LIVE_BLOCKS.load(Ordering::Relaxed),
+            G_LIVE_BYTES.load(Ordering::Relaxed),
+        );
     }
     fn drop_live(n: u64, bytes: usize) {
         // Plain subtract, NO zero-clamp: batched cross-thread flushes can
@@ -256,6 +452,32 @@ pub mod stats {
     }
     pub fn count_realloc(n: u64) {
         G_REALLOCS.fetch_add(n as usize, Ordering::Relaxed);
+    }
+
+    /// Applies one thread cache's batch to the counters. The caller holds the
+    /// publication lock (`TlsCache::flush_stats`).
+    pub fn publish_batch(
+        small_allocs: u64,
+        small_frees: u64,
+        large_allocs: u64,
+        large_frees: u64,
+        reallocs: u64,
+        live_bytes: i64,
+    ) {
+        G_SMALL_ALLOCS.fetch_add(small_allocs as usize, Ordering::Relaxed);
+        G_SMALL_FREES.fetch_add(small_frees as usize, Ordering::Relaxed);
+        G_LARGE_ALLOCS.fetch_add(large_allocs as usize, Ordering::Relaxed);
+        G_LARGE_FREES.fetch_add(large_frees as usize, Ordering::Relaxed);
+        G_REALLOCS.fetch_add(reallocs as usize, Ordering::Relaxed);
+        // Wrapping adds, NO zero-clamp, like drop_live: a batch can free more
+        // than it allocated (its blocks were counted by an earlier batch).
+        let blocks = (small_allocs + large_allocs).wrapping_sub(small_frees + large_frees);
+        G_LIVE_BLOCKS.fetch_add(blocks as usize, Ordering::Relaxed);
+        G_LIVE_BYTES.fetch_add(live_bytes as usize, Ordering::Relaxed);
+        ratchet_peaks(
+            G_LIVE_BLOCKS.load(Ordering::Relaxed),
+            G_LIVE_BYTES.load(Ordering::Relaxed),
+        );
     }
     pub fn count_os_alloc(bytes: usize) {
         G_OS_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -300,13 +522,52 @@ pub mod stats {
     }
 
     pub fn snapshot(out: &mut FastAllocStats) {
-        out.small_allocs = G_SMALL_ALLOCS.load(Ordering::Relaxed);
-        out.small_frees = G_SMALL_FREES.load(Ordering::Relaxed);
-        out.large_allocs = G_LARGE_ALLOCS.load(Ordering::Relaxed);
-        out.large_frees = G_LARGE_FREES.load(Ordering::Relaxed);
-        out.reallocs = G_REALLOCS.load(Ordering::Relaxed);
-        out.current_live_blocks = G_LIVE_BLOCKS.load(Ordering::Relaxed);
-        out.current_live_bytes = G_LIVE_BYTES.load(Ordering::Relaxed);
+        // Every counter as of one moment: no half-published batch (see
+        // PUBLISH_LOCK), and with the batches the thread caches have not
+        // published yet (see PendingSlot).
+        let _publication = lock_publication();
+        let mut small_allocs = G_SMALL_ALLOCS.load(Ordering::Relaxed);
+        let mut small_frees = G_SMALL_FREES.load(Ordering::Relaxed);
+        let mut large_allocs = G_LARGE_ALLOCS.load(Ordering::Relaxed);
+        let mut large_frees = G_LARGE_FREES.load(Ordering::Relaxed);
+        let mut reallocs = G_REALLOCS.load(Ordering::Relaxed);
+        let mut live_blocks = G_LIVE_BLOCKS.load(Ordering::Relaxed);
+        let mut live_bytes = G_LIVE_BYTES.load(Ordering::Relaxed);
+        let used = PENDING_SLOTS_USED.load(Ordering::Relaxed);
+        for slot in &PENDING_SLOTS[..used] {
+            let sa = slot.small_allocs.load(Ordering::Relaxed);
+            let sf = slot.small_frees.load(Ordering::Relaxed);
+            let la = slot.large_allocs.load(Ordering::Relaxed);
+            let lf = slot.large_frees.load(Ordering::Relaxed);
+            small_allocs = small_allocs.wrapping_add(sa as usize);
+            small_frees = small_frees.wrapping_add(sf as usize);
+            large_allocs = large_allocs.wrapping_add(la as usize);
+            large_frees = large_frees.wrapping_add(lf as usize);
+            reallocs = reallocs.wrapping_add(slot.reallocs.load(Ordering::Relaxed) as usize);
+            live_blocks = live_blocks.wrapping_add((sa + la).wrapping_sub(sf + lf) as usize);
+            live_bytes = live_bytes.wrapping_add(slot.live_bytes.load(Ordering::Relaxed) as usize);
+        }
+        drop(_publication);
+
+        // The peak is never below the live set it is reported next to: the
+        // batches of threads that allocate and free again between two
+        // flushes are visible here first.
+        #[cfg(feature = "debug-mode")]
+        {
+            // Registry values are exact - prefer them over the approximate
+            // atomics. Process-wide, like the atomics they replace.
+            live_blocks = registry().live_count_all_threads();
+            live_bytes = registry().live_bytes_all_threads();
+        }
+        ratchet_peaks(live_blocks, live_bytes);
+
+        out.small_allocs = small_allocs;
+        out.small_frees = small_frees;
+        out.large_allocs = large_allocs;
+        out.large_frees = large_frees;
+        out.reallocs = reallocs;
+        out.current_live_blocks = live_blocks;
+        out.current_live_bytes = live_bytes;
         out.peak_live_blocks = G_PEAK_LIVE_BLOCKS.load(Ordering::Relaxed);
         out.peak_live_bytes = G_PEAK_LIVE_BYTES.load(Ordering::Relaxed);
         out.os_alloc_calls = G_OS_ALLOCS.load(Ordering::Relaxed);
@@ -319,13 +580,6 @@ pub mod stats {
         out.pending_queue_pushes = G_PENDING_PUSHES.load(Ordering::Relaxed);
         out.thread_caches_created = G_TLS_CREATED.load(Ordering::Relaxed);
         out.thread_caches_destroyed = G_TLS_DESTROYED.load(Ordering::Relaxed);
-        #[cfg(feature = "debug-mode")]
-        {
-            // Registry values are exact - prefer them over the approximate
-            // atomics.
-            out.current_live_blocks = registry().live_count();
-            out.current_live_bytes = registry().live_bytes();
-        }
     }
 }
 
@@ -578,7 +832,27 @@ impl AllocRegistry {
         s.erase(ptr, out)
     }
 
+    /// Live blocks allocated by the calling thread.
+    ///
+    /// Every record is stamped with the id of the thread that made the
+    /// allocation (`AllocRecord::thread_id`), and the live totals and the
+    /// test reset are scoped to the calling thread. Rust's test harness runs
+    /// the tests of one binary on parallel threads of one process, so a
+    /// process-wide total would also count the blocks of every other test
+    /// and a process-wide reset would erase them (their frees would then be
+    /// reported as double frees). The process-wide figure is
+    /// `live_count_all_threads`.
     pub fn live_count(&self) -> usize {
+        self.live_on_thread(current_thread_id()).0
+    }
+
+    /// Live bytes allocated by the calling thread (see `live_count`).
+    pub fn live_bytes(&self) -> usize {
+        self.live_on_thread(current_thread_id()).1
+    }
+
+    /// Live blocks of the whole process, every thread included.
+    pub fn live_count_all_threads(&self) -> usize {
         let mut n = 0;
         for s in &self.shards {
             n += s.lock().unwrap_or_else(|e| e.into_inner()).count;
@@ -586,12 +860,36 @@ impl AllocRegistry {
         n
     }
 
-    pub fn live_bytes(&self) -> usize {
+    /// Live bytes of the whole process, every thread included.
+    pub fn live_bytes_all_threads(&self) -> usize {
         let mut n = 0;
         for s in &self.shards {
             n += s.lock().unwrap_or_else(|e| e.into_inner()).live_bytes;
         }
         n
+    }
+
+    /// (blocks, bytes) whose record names thread `tid` as its allocator.
+    fn live_on_thread(&self, tid: u64) -> (usize, usize) {
+        let mut blocks = 0;
+        let mut bytes = 0;
+        for s in &self.shards {
+            let s = s.lock().unwrap_or_else(|e| e.into_inner());
+            if s.table.is_null() {
+                continue;
+            }
+            unsafe {
+                for i in 0..s.capacity {
+                    let rec = &*s.table.add(i);
+                    if rec.ptr.is_null() || is_tombstone(rec.ptr) || rec.thread_id != tid {
+                        continue;
+                    }
+                    blocks += 1;
+                    bytes += rec.size;
+                }
+            }
+        }
+        (blocks, bytes)
     }
 
     pub fn dump_leaks(&self) {
@@ -646,19 +944,38 @@ impl AllocRegistry {
         );
     }
 
+    /// Test seam: forgets the live records of the calling thread (see
+    /// `live_count`). The records of other threads stay registered, so their
+    /// frees are still recognised while tests run in parallel.
+    ///
+    /// Thread ids are recycled by the OS once a thread exits (Windows hands
+    /// them out again at once), so this also drops records that a since
+    /// exited thread left behind under the calling thread's id. That is what
+    /// a test needs: it starts from a clean slate for its own id.
     pub fn reset_for_testing(&self) {
+        let me = current_thread_id();
         for s in &self.shards {
             let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.table.is_null() {
-                unsafe {
-                    core::ptr::write_bytes(s.table, 0, s.capacity);
+            if s.table.is_null() {
+                continue;
+            }
+            unsafe {
+                for i in 0..s.capacity {
+                    let rec = &mut *s.table.add(i);
+                    if rec.ptr.is_null() || is_tombstone(rec.ptr) || rec.thread_id != me {
+                        continue;
+                    }
+                    // A tombstone, not a blank slot: the probe chains of the
+                    // records that stay run through this table.
+                    rec.ptr = tombstone();
+                    s.count -= 1;
+                    s.tombstones += 1;
+                    if s.live_bytes >= rec.size {
+                        s.live_bytes -= rec.size;
+                    }
                 }
             }
-            s.count = 0;
-            s.tombstones = 0;
-            s.live_bytes = 0;
         }
-        self.sequence.store(0, Ordering::Relaxed);
     }
 }
 

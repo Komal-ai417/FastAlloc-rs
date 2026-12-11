@@ -164,9 +164,7 @@ impl CachePool {
             self.lock.release();
         } else {
             self.lock.release();
-            let page_size = os_memory::page_size();
-            let alloc_size = (core::mem::size_of::<TlsCache>() + page_size - 1) & !(page_size - 1);
-            os_memory::free_pages(c.cast::<u8>(), alloc_size);
+            free_cache_storage(c);
         }
     }
 
@@ -186,6 +184,15 @@ impl CachePool {
     }
 }
 
+// Gives a cache's storage back to the OS, together with the pending-stats
+// slot it owns (a pooled cache keeps its slot for its next thread).
+unsafe fn free_cache_storage(cache: *mut TlsCache) {
+    stats::release_pending_slot((*cache).stats_slot);
+    let page_size = os_memory::page_size();
+    let alloc_size = (core::mem::size_of::<TlsCache>() + page_size - 1) & !(page_size - 1);
+    os_memory::free_pages(cache.cast::<u8>(), alloc_size);
+}
+
 // Park a retired cache in the pool or return to the OS.
 // flushed_ok == false is the shutdown path: the destructor was skipped
 // (other statics may be mid-teardown) and the raw storage is freed
@@ -195,9 +202,7 @@ unsafe fn recycle_or_free_cache(cache: *mut TlsCache, flushed_ok: bool) {
         CACHE_POOL.push(cache);
         return;
     }
-    let page_size = os_memory::page_size();
-    let alloc_size = (core::mem::size_of::<TlsCache>() + page_size - 1) & !(page_size - 1);
-    os_memory::free_pages(cache.cast::<u8>(), alloc_size);
+    free_cache_storage(cache);
 }
 
 // ===========================================================================
@@ -310,7 +315,8 @@ pub fn get_slow() -> *mut TlsCache {
     let alloc_size = (core::mem::size_of::<TlsCache>() + page_size - 1) & !(page_size - 1);
     // Recycle a retired cache when possible: no mmap, no first-touch faults.
     let mut mem = unsafe { CACHE_POOL.pop() }.cast::<u8>();
-    if mem.is_null() {
+    let fresh = mem.is_null();
+    if fresh {
         mem = os_memory::allocate_pages(alloc_size);
     }
     if mem.is_null() {
@@ -320,6 +326,10 @@ pub fn get_slow() -> *mut TlsCache {
         std::process::abort();
     }
     let cache = mem.cast::<TlsCache>();
+    if fresh {
+        // A pooled cache keeps the pending-stats slot of its previous thread.
+        unsafe { (*cache).stats_slot = stats::acquire_pending_slot() };
+    }
     unsafe { TlsCache::init(cache) };
     #[cfg(windows)]
     let rc = unsafe { FlsSetValue(key as u32, cache.cast::<c_void>()) } == 0;
@@ -362,6 +372,11 @@ struct LargeFreeEntry {
 // Hot-path statistics batching: plain increments (no atomics!)
 // accumulated per thread and flushed to the global counters every
 // K_STATS_FLUSH_OPS operations, at stats() calls and at thread exit.
+//
+// The unpublished part of the batch is mirrored on every operation into the
+// cache's pending slot, a cache line only this thread writes (relaxed
+// stores), so that a snapshot on another thread still sees the operations
+// of a thread that has stopped short of a flush (see debug_aid::stats).
 // ------------------------------------------------------------------
 const K_STATS_FLUSH_OPS: u64 = 256;
 
@@ -369,28 +384,24 @@ const K_STATS_FLUSH_OPS: u64 = 256;
 #[derive(Clone, Copy)]
 struct LocalStats {
     small_allocs: u64,
-    small_alloc_bytes: u64,
     small_frees: u64,
-    small_free_bytes: u64,
     large_allocs: u64,
-    large_alloc_bytes: u64,
     large_frees: u64,
-    large_free_bytes: u64,
     reallocs: u64,
+    // Allocated bytes minus freed bytes of the batch: only the net value
+    // moves the process-wide live-bytes counter.
+    live_bytes: i64,
     ops: u64,
 }
 impl LocalStats {
     const fn zeroed() -> Self {
         LocalStats {
             small_allocs: 0,
-            small_alloc_bytes: 0,
             small_frees: 0,
-            small_free_bytes: 0,
             large_allocs: 0,
-            large_alloc_bytes: 0,
             large_frees: 0,
-            large_free_bytes: 0,
             reallocs: 0,
+            live_bytes: 0,
             ops: 0,
         }
     }
@@ -410,6 +421,10 @@ pub struct TlsCache {
     large_free_bins: [*mut LargeFreeEntry; NUM_LARGE_CLASSES],
     large_counts: [usize; NUM_LARGE_CLASSES],
     stats: LocalStats,
+    // Mirror of the unpublished part of `stats` (debug_aid::stats::
+    // PendingSlot); null only when the process ran out of slots, in which
+    // case every operation publishes its batch at once.
+    stats_slot: *mut stats::PendingSlot,
 }
 
 impl TlsCache {
@@ -432,6 +447,9 @@ impl TlsCache {
             (*cache).large_counts[i] = 0;
         }
         (*cache).stats = LocalStats::zeroed();
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot).clear();
+        }
         #[cfg(feature = "logging")]
         if crate::debug_aid::log_enabled(crate::debug_aid::LogLevel::Debug) {
             crate::debug_aid::log_event(
@@ -794,54 +812,73 @@ impl TlsCache {
     // ------------------------------------------------------------------
     // Hot-path statistics batching (plain member increments, no atomics!)
     // ------------------------------------------------------------------
+    /// Publishes the batch once the flush threshold is reached. A cache
+    /// without a pending slot publishes every operation at once: no operation
+    /// of any thread may be invisible to a snapshot on another thread.
+    #[inline]
+    unsafe fn maybe_flush(cache: *mut TlsCache) {
+        let st = core::ptr::addr_of_mut!((*cache).stats);
+        if (*cache).stats_slot.is_null() || (*st).ops >= K_STATS_FLUSH_OPS {
+            Self::flush_stats(cache);
+        }
+    }
     #[inline]
     pub unsafe fn count_small_alloc(cache: *mut TlsCache, bytes: usize) {
         let st = core::ptr::addr_of_mut!((*cache).stats);
         (*st).small_allocs += 1;
-        (*st).small_alloc_bytes += bytes as u64;
+        (*st).live_bytes += bytes as i64;
         (*st).ops += 1;
-        if (*st).ops >= K_STATS_FLUSH_OPS {
-            Self::flush_stats(cache);
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot)
+                .store_small_alloc((*st).small_allocs as usize, (*st).live_bytes as isize);
         }
+        Self::maybe_flush(cache);
     }
     #[inline]
     pub unsafe fn count_small_free(cache: *mut TlsCache, bytes: usize) {
         let st = core::ptr::addr_of_mut!((*cache).stats);
         (*st).small_frees += 1;
-        (*st).small_free_bytes += bytes as u64;
+        (*st).live_bytes -= bytes as i64;
         (*st).ops += 1;
-        if (*st).ops >= K_STATS_FLUSH_OPS {
-            Self::flush_stats(cache);
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot)
+                .store_small_free((*st).small_frees as usize, (*st).live_bytes as isize);
         }
+        Self::maybe_flush(cache);
     }
     #[inline]
     pub unsafe fn count_large_alloc(cache: *mut TlsCache, bytes: usize) {
         let st = core::ptr::addr_of_mut!((*cache).stats);
         (*st).large_allocs += 1;
-        (*st).large_alloc_bytes += bytes as u64;
+        (*st).live_bytes += bytes as i64;
         (*st).ops += 1;
-        if (*st).ops >= K_STATS_FLUSH_OPS {
-            Self::flush_stats(cache);
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot)
+                .store_large_alloc((*st).large_allocs as usize, (*st).live_bytes as isize);
         }
+        Self::maybe_flush(cache);
     }
     #[inline]
     pub unsafe fn count_large_free(cache: *mut TlsCache, bytes: usize) {
         let st = core::ptr::addr_of_mut!((*cache).stats);
         (*st).large_frees += 1;
-        (*st).large_free_bytes += bytes as u64;
+        (*st).live_bytes -= bytes as i64;
         (*st).ops += 1;
-        if (*st).ops >= K_STATS_FLUSH_OPS {
-            Self::flush_stats(cache);
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot)
+                .store_large_free((*st).large_frees as usize, (*st).live_bytes as isize);
         }
+        Self::maybe_flush(cache);
     }
     #[inline]
     pub unsafe fn count_realloc(cache: *mut TlsCache) {
         let st = core::ptr::addr_of_mut!((*cache).stats);
         (*st).reallocs += 1;
         (*st).ops += 1;
-        if (*st).ops >= K_STATS_FLUSH_OPS {
-            Self::flush_stats(cache);
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot).store_realloc((*st).reallocs as usize);
         }
+        Self::maybe_flush(cache);
     }
 
     pub unsafe fn flush_stats(cache: *mut TlsCache) {
@@ -849,12 +886,24 @@ impl TlsCache {
         if (*st).ops == 0 {
             return;
         }
-        stats::count_small_alloc((*st).small_allocs, (*st).small_alloc_bytes as usize);
-        stats::count_small_free((*st).small_frees, (*st).small_free_bytes as usize);
-        stats::count_large_alloc((*st).large_allocs, (*st).large_alloc_bytes as usize);
-        stats::count_large_free((*st).large_frees, (*st).large_free_bytes as usize);
-        stats::count_realloc((*st).reallocs);
+        // One batch is several independent counter updates; it is published
+        // under the stats publication lock so a concurrent fast_alloc_stats()
+        // never reads its alloc counters without its free counters, nor the
+        // batch both published and still mirrored (see
+        // debug_aid::stats::PUBLISH_LOCK).
+        let _publication = stats::lock_publication();
+        stats::publish_batch(
+            (*st).small_allocs,
+            (*st).small_frees,
+            (*st).large_allocs,
+            (*st).large_frees,
+            (*st).reallocs,
+            (*st).live_bytes,
+        );
         *st = LocalStats::zeroed();
+        if !(*cache).stats_slot.is_null() {
+            (*(*cache).stats_slot).clear();
+        }
     }
 
     /// Diagnostic pointer scan: inspect bin and large-cache heads for

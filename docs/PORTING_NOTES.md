@@ -44,6 +44,30 @@ protocol, the same state-stamp scheme, the same debug instrumentation.
   `SetViolationHandler` seam) and unwind out of the violation site with
   `catch_unwind`; the handler contract ("terminate or unwind") is the
   same one the C++ tests rely on.
+- `reset_for_testing`, `live_count` and `live_bytes` of the debug registry
+  look at the calling thread's records only; `live_count_all_threads` and
+  `live_bytes_all_threads` cover every thread (a statistics snapshot uses
+  those). The C++ suite resets one process-wide registry between its
+  sequential tests; the Rust harness runs its tests in parallel, each on
+  its own worker thread, and a process-wide reset or lookup there erases or
+  mixes the records of other tests, so that a live block reads as freed.
+
+## Page record (`src/config.rs`)
+
+- The free and realloc entry guards use `is_recorded_user_ptr` instead of
+  the C++ range check alone (`is_plausible_user_ptr`, kept and exported).
+  The range `[floor, ceiling)` also covers whatever lies between two of the
+  allocator's mappings (thread stacks, libraries, the C library's heap), and
+  on Linux the kernel places new mappings below the existing ones, so a
+  worker thread's stack regularly falls inside it. A stack address then
+  passed the range check and the guard read a block header through it,
+  which AddressSanitizer reports as a stack-buffer-underflow.
+- The port keeps a record of the pages the allocator holds: a two-level
+  bitmap with one bit per 4 KiB page, fed by `note_heap_mapping` and, for
+  memory that goes back to the operating system, by
+  `forget_heap_mapping` (called before the release). A pointer is the
+  allocator's only if it and its header lie in recorded pages. Regions the
+  record cannot cover fall back to the range check.
 
 ## Atomics and locks
 
@@ -77,6 +101,18 @@ protocol, the same state-stamp scheme, the same debug instrumentation.
   the 2^63 sanity ceiling and the no-clamp subtract are all identical.
   The public `FastAllocStats` struct has the same fields, renamed to Rust
   snake_case.
+- A batch is published, and a snapshot reads the counters, under one
+  publication lock: a batch is several counter updates, and a parallel
+  reader must not see its allocations without its frees.
+- The part of a batch that a thread cache has not published yet is mirrored
+  on every operation into a per-cache pending slot (relaxed stores to a
+  cache line only the owning thread writes) and is added to every snapshot.
+  In the C++ suite a test that ends with frees has its destructor flush the
+  residue before the next test starts; the Rust harness runs each test on
+  its own worker thread, and that worker's exit flush can land after the
+  next test's `fast_alloc_stats()` calls. The mirror keeps the exact-delta
+  assertions of `test_stats_balance.rs` true without a read-modify-write on
+  the allocation path.
 
 ## Tests
 
