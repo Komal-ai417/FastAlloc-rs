@@ -89,7 +89,10 @@ THROUGHPUT_WORKLOADS = [w for w in ALL_WORKLOADS if w != "overhead"]
 
 
 def detect_preload(name: str, env, bin_path: Path):
-    """Detect an LD_PRELOAD-able allocator and return (label, env)."""
+    """Detect an LD_PRELOAD-able allocator. Returns (label, env) or None when
+    the allocator is not installed; the caller then skips the optional
+    column instead of failing the whole matrix (the build of an optional
+    comparison allocator is itself continue-on-error upstream)."""
     probes = {
         "jemalloc": ("libjemalloc.so.2", "libjemalloc.so"),
         "mimalloc": ("libmimalloc.so.2", "libmimalloc.so"),
@@ -102,7 +105,9 @@ def detect_preload(name: str, env, bin_path: Path):
             env = dict(env)
             env["LD_PRELOAD"] = str(found)
             return name, env
-    sys.exit(f"error: {name} requested but not found on this system")
+    print(f"bench_compare: {name} not found on this system - skipping its "
+          "column (install it or fix its build step to include it)")
+    return None
 
 
 def run_cell(alloc: str, workload: str, threads: int, reps: int, quick: bool,
@@ -111,7 +116,10 @@ def run_cell(alloc: str, workload: str, threads: int, reps: int, quick: bool,
     env = dict(os.environ)
     label = "FastAlloc-rs" if alloc == "fast" else alloc
     if alloc != "fast":
-        label, env = detect_preload(alloc, env, BENCH_SUITE)
+        probed = detect_preload(alloc, env, BENCH_SUITE)
+        if probed is None:
+            return {}  # optional allocator missing: cell skipped
+        label, env = probed
     args = [
         str(BENCH_SUITE),
         "--alloc", "fast" if alloc == "fast" else "std",
