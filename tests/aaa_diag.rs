@@ -10,10 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn root() -> PathBuf {
+    // CARGO_MANIFEST_DIR for a test target is the PACKAGE root (where
+    // Cargo.toml and tests/ live) - no parent() needed.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
 }
 
 fn sanitize(s: &str) -> String {
@@ -172,10 +171,20 @@ fn annotation_bridge() {
     // GitHub allows at most 10 error annotations per step: one line per
     // failing binary (plus one summary), not per case.
     let mut lines: Vec<String> = Vec::new();
+    let mut deps_sample: Vec<String> = std::fs::read_dir(&deps)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(8)
+        .filter_map(|e| e.file_name().to_str().map(|f| f.to_string()))
+        .collect();
+    deps_sample.sort();
     let summary = format!(
-        "::error::DIAG-SUMMARY ok={} bad={} ok-list=[{}]",
+        "::error::DIAG-SUMMARY ok={} bad={} root={} deps-sample=[{}] ok-list=[{}]",
         ok.len(),
         bad.len(),
+        sanitize(&root.display().to_string()),
+        sanitize(&deps_sample.join(",")),
         ok.join(",")
     );
     lines.push(summary);
