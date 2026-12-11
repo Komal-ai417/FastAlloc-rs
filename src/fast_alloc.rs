@@ -160,7 +160,7 @@ fn report_corrupt_aligned_stash(ptr: *mut c_void, field: &str, value: usize) {
         let _ = writeln!(
             std::io::stderr(),
             "[fastalloc-invariant] over-aligned block at {:p}: stash field '{}' = {:#x} is \
-             inconsistent with the block. Pointer dropped (leaked), allocator state \
+             inconsistent with the block. Pointer dropped (leak), allocator state \
              protected.",
             ptr,
             field,
@@ -377,8 +377,21 @@ mod debug_hooks {
     ) -> crate::debug_aid::AllocRecord {
         let mut rec = None;
         if !crate::debug_aid::registry().erase(user, &mut rec) {
+            // Not a live allocation. Classify exactly: a pointer inside a
+            // span the allocator still holds is a double free (the freed
+            // block sits in a slab); a pointer into the program's own
+            // memory - a thread stack, a static, or garbage that landed
+            // inside the address envelope because reservations and the
+            // program's mappings interleave - was never a FastAlloc block
+            // and is an invalid free. The envelope check alone cannot tell
+            // these apart, so the span structures decide.
+            let kind = if crate::os_memory::owns_memory(user) {
+                Violation::DoubleFree
+            } else {
+                Violation::InvalidFree
+            };
             fatal_debug(
-                Violation::DoubleFree,
+                kind,
                 user,
                 0,
                 "fast_free: pointer is not live (double free or invalid free)",
@@ -431,8 +444,21 @@ mod debug_hooks {
     ) -> crate::debug_aid::AllocRecord {
         let mut rec = None;
         if !crate::debug_aid::registry().erase(user, &mut rec) {
+            // Same exact classification as the small path: span-owned (or
+            // a header whose liveness marker still stands - a cached span
+            // whose record was already erased) is a double free; anything
+            // else was never a FastAlloc block. The slab slot was already
+            // read to route here, so re-reading it through the header adds
+            // no new dereference.
+            let owned = crate::os_memory::owns_memory(user)
+                || (*header).slab as usize == debug_pat::LARGE_MAGIC as usize;
+            let kind = if owned {
+                Violation::DoubleFree
+            } else {
+                Violation::InvalidFree
+            };
             fatal_debug(
-                Violation::DoubleFree,
+                kind,
                 user,
                 0,
                 "fast_free: pointer is not live (double free or invalid free)",
@@ -802,6 +828,17 @@ pub unsafe fn fast_free(ptr: *mut c_void) {
     }
     #[cfg(not(feature = "debug-mode"))]
     {
+        // Weak plausibility only: the header names a slab-shaped address of
+        // a known class. The full slab-ownership validation (slab magic,
+        // block range) happens where the block reaches a slab - the batch
+        // flush of the thread cache (block_slab_usable) - which is also
+        // where a block whose header was corrupted after the fact is
+        // dropped; here the free is still accounted for, because the block
+        // was handed out and is being returned (the differential tests
+        // pin this: the accounting of a dropped corrupted block stays
+        // balanced). Nothing that fails the full validation can reach a
+        // slab free list, and the canary state check in
+        // deallocate_block rejects a block that is not live.
         if !is_plausible_heap_ptr(slab_field.cast())
             || ((*block).class_index as usize) >= NUM_SIZE_CLASSES
         {
@@ -941,8 +978,17 @@ pub unsafe fn fast_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
         // it.
         let mut live = None;
         if !crate::debug_aid::registry().erase(ptr, &mut live) {
+            // Exact classification, as in debug_on_free_small: span-owned
+            // memory is a double free / use after free; the program's own
+            // memory (a stack or static object that slipped past the
+            // address-envelope check) was never a FastAlloc block.
+            let kind = if crate::os_memory::owns_memory(ptr) {
+                Violation::DoubleFree
+            } else {
+                Violation::InvalidFree
+            };
             fatal_debug(
-                Violation::DoubleFree,
+                kind,
                 ptr,
                 0,
                 "fast_realloc: pointer is not live (double free or use after free)",
