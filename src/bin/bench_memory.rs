@@ -71,7 +71,11 @@ fn rss_peak() -> usize {
         }
         extern "system" {
             fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn GetProcessMemoryInfo(
+            // The kernel32 export of the PSAPI function since Windows 7
+            // (what the SDK's own headers call it with PSAPI_VERSION=2);
+            // the plain GetProcessMemoryInfo symbol lives in psapi.lib,
+            // which is not in rustc's default link set.
+            fn K32GetProcessMemoryInfo(
                 process: *mut core::ffi::c_void,
                 ppsmem_counters: *mut ProcessMemoryCounters,
                 cb: u32,
@@ -80,7 +84,7 @@ fn rss_peak() -> usize {
         unsafe {
             let mut pmc: ProcessMemoryCounters = core::mem::zeroed();
             pmc.cb = core::mem::size_of::<ProcessMemoryCounters>() as u32;
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
                 pmc.peak_working_set_size
             } else {
                 0
