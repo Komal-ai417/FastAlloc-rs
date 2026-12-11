@@ -686,6 +686,14 @@ mod winva {
     pub fn registry_decommit_range(ptr: *mut u8, size: usize) {
         Registry::decommit_range(ptr, size);
     }
+    /// Whether 'ptr' lies inside a reservation that is still tracked (the
+    /// diagnostic-exact answer to "is this address ours?"). Used on
+    /// already-suspect paths only (never on the alloc/free fast paths),
+    /// because it takes the registry lock.
+    pub fn registry_contains(ptr: *mut u8) -> bool {
+        let g = REGISTRY.mu.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { g.find(ptr, 1).is_some() }
+    }
 }
 
 // ===========================================================================
@@ -773,6 +781,43 @@ pub fn is_pool_backed(ptr: *mut u8) -> bool {
 #[cfg(any(windows, feature = "winva-emulation"))]
 pub fn is_pool_backed(_ptr: *mut u8) -> bool {
     false
+}
+
+/// Whether 'ptr' lies in a span the allocator currently holds: a live
+/// reservation on the winva path, a pool chunk or a kept header page on the
+/// other platforms. This is the diagnostic-exact answer to "is this
+/// address ours?"; unlike the address-envelope check (heap floor/ceiling)
+/// it can never be fooled by the program's own memory (thread stacks,
+/// statics) interleaving into the envelope, because it consults the span
+/// structures themselves. It takes a lock or scans the kept-page table, so
+/// it belongs on already-suspect paths (foreign-pointer classification),
+/// never on the alloc/free fast paths.
+pub fn owns_memory(ptr: *const core::ffi::c_void) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    #[cfg(any(windows, feature = "winva-emulation"))]
+    {
+        winva::registry_contains(ptr as *mut u8)
+    }
+    #[cfg(not(any(windows, feature = "winva-emulation")))]
+    {
+        let p = ptr as *mut u8;
+        if span_pool::is_pool_backed(p) {
+            return true;
+        }
+        // A released span keeps its first page mapped (module doc): a
+        // dangling pointer landing there is still the allocator's own
+        // memory, not the program's.
+        let page = (p as usize) & !(page_size() - 1);
+        for slot in 0..KEPT_HEADER_PAGE_LIMIT {
+            let kept = KEPT_HEADER_PAGES[slot].load(Ordering::Relaxed);
+            if kept != 0 && kept == page {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub fn kept_page_limit() -> usize {
