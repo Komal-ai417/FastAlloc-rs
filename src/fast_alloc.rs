@@ -160,7 +160,7 @@ fn report_corrupt_aligned_stash(ptr: *mut c_void, field: &str, value: usize) {
         let _ = writeln!(
             std::io::stderr(),
             "[fastalloc-invariant] over-aligned block at {:p}: stash field '{}' = {:#x} is \
-             inconsistent with the block. Pointer dropped (leak), allocator state \
+             inconsistent with the block. Pointer dropped (leaked), allocator state \
              protected.",
             ptr,
             field,
