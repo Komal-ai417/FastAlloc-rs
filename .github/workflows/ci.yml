@@ -81,13 +81,21 @@ jobs:
       - name: clippy (winva-emulation)
         run: cargo clippy --release --all-targets --features winva-emulation -- -D warnings
 
-  # Sanitizer runs of the whole test suite (the Rust analog of the C++
-  # sanitizers matrix: address+undefined, thread, and the leak run — the
-  # address run carries detect_leaks=1). The allocator_may_return_null=1
-  # option is the same libc-compatibility mode the C++ compiles into its
-  # test binaries via tests/sanitizer_defaults.cpp (its weak-symbol hooks
-  # have no stable-Rust equivalent; the environment variable provides the
-  # documented defaults, and per-flag precedence is env > either).
+  # Sanitizer runs of the test suite (the Rust analog of the C++ sanitizers
+  # matrix: address+undefined, thread, and the leak run — the address run
+  # carries detect_leaks=1). The allocator_may_return_null=1 option is the
+  # same libc-compatibility mode the C++ compiles into its test binaries
+  # via tests/sanitizer_defaults.cpp (its weak-symbol hooks have no
+  # stable-Rust equivalent; the environment variable provides the documented
+  # defaults, and per-flag precedence is env > either).
+  #
+  # Doc tests are deliberately NOT run here (--tests): rustdoc compiles the
+  # doctest targets itself, and cargo hands rustdoc RUSTDOCFLAGS only — the
+  # sanitizer instrumentation and the ABI-mismatch allowance below live in
+  # RUSTFLAGS and never reach the doctest compilation, so the current
+  # nightly denies the doctest target's link against the sanitizer-built
+  # artifacts outright (the hard "mixing -Zsanitizer" ABI error). Doc tests
+  # stay covered by the build-test and build-test-dev jobs.
   sanitizers:
     name: sanitizer-${{ matrix.sanitizer }}
     runs-on: ubuntu-latest
@@ -102,13 +110,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
+      # AddressSanitizer: the instrumented crate links against the
+      # uninstrumented precompiled std — the same intentional mix the
+      # allowance below permits for the thread run's host artifacts.
       - name: Test (address)
         if: matrix.sanitizer == 'address'
         env:
           ASAN_OPTIONS: allocator_may_return_null=1:detect_leaks=1:halt_on_error=1
         run: >
-          RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1"
-          cargo test --release --no-fail-fast
+          RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1 -Cunsafe-allow-abi-mismatch=sanitizer"
+          cargo test --release --no-fail-fast --tests
       # ThreadSanitizer: std is rebuilt with the same instrumentation
       # (-Zbuild-std): the precompiled std's Once/mpmc internals are
       # invisible to TSan, whose missing happens-before edges read as data
@@ -125,7 +136,7 @@ jobs:
           FASTALLOC_UNDER_TSAN: "1"
         run: >
           RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1 -Cunsafe-allow-abi-mismatch=sanitizer"
-          cargo test --release --no-fail-fast -Zbuild-std
+          cargo test --release --no-fail-fast -Zbuild-std --tests
 
   # Fuzzing: the standalone op-interpreter campaigns (release semantics
   # and FASTALLOC_DEBUG semantics, like the C++ fuzzing job) plus the
@@ -304,7 +315,7 @@ jobs:
           done
           if [ $rc -ne 0 ]; then echo "bench_suite rc=$rc (see FAILURES.txt above)"; fi
 
-      # --- verdict tool smoke (Linux): bench_compare.py drives the same
+      # --- verdict tool smoke (bench_compare.py drives the same
       #     bench_suite matrix through its quick preset and writes
       #     bench_report.md + chart-ready JSON ---
       - name: Verdict tool smoke (bench_compare.py)
@@ -421,6 +432,23 @@ jobs:
           python3 benchmarks/benchsuite/bench_compare.py
           --allocs fast,glibc,jemalloc,mimalloc --reps 3 --threads 1,2,4
           --out benchmarks/results
+      # bench_compare writes bench_report.md to --out; surface it on the
+      # run's summary page so the values are visible without opening the
+      # log or downloading the artifact. A missing jemalloc/mimalloc
+      # library no longer aborts the matrix: the allocator is skipped with
+      # a warning and the report notes it.
+      - name: Surface matrix report in the job summary
+        if: always()
+        run: |
+          {
+            echo "# Cross-allocator benchmark matrix"
+            echo ""
+            if [ -f benchmarks/results/bench_report.md ]; then
+              cat benchmarks/results/bench_report.md
+            else
+              echo "_bench_report.md was not generated — see the matrix step log._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matrix results
         if: always()
         uses: actions/upload-artifact@v4

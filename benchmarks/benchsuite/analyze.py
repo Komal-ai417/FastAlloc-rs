@@ -31,7 +31,7 @@ def load(path: Path):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
-                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jsonl", type=Path, help="raw JSONL from bench_suite")
     ap.add_argument("--baseline", default="fast",
                     help="the baseline label for multipliers (default: fast)")
@@ -47,12 +47,17 @@ def main() -> int:
     print(f"records: {sum(len(v) for v in cells.values())}  "
           f"labels: {labels}  threads: {threads}\n")
 
-    print(f"{'workload':<14} {'T':>2} " + " ".join(f"{l:>14}" for l in labels) + "   multiplier")
+    # The multiplier column is baseline vs the fastest non-baseline
+    # allocator in the same cell (best-other / baseline: >1 means the
+    # baseline is that many times faster than the best other).
+    print(f"{'workload':<14} {'T':>2} " + " ".join(f"{l:>14}" for l in labels)
+          + "   mult (best-other/baseline)")
     print("-" * (20 + 16 * len(labels)))
     for w in workloads:
         for t in threads:
             row = []
             base = None
+            others = []
             for l in labels:
                 recs = cells.get((l, w, t))
                 if recs:
@@ -60,9 +65,11 @@ def main() -> int:
                     row.append(f"{med:>14.2f}")
                     if l == args.baseline:
                         base = med
+                    else:
+                        others.append(med)
                 else:
                     row.append(f"{'n/a':>14}")
-            mult = f"{base / statistics.median(r['ns_per_op'] for r in cells[(l, w, t)][-1]['reps']):.2f}x" if base else ""
+            mult = f"{min(others) / base:.2f}x" if base and others else ""
             print(f"{w:<14} {t:>2} " + " ".join(row) + f"   {mult}")
 
     # memory accounting (overhead workload notes)
@@ -71,7 +78,7 @@ def main() -> int:
         if w != "overhead":
             continue
         rep = recs[-1]["reps"][-1]
-        print(f"  {l:<10} T={t}: {rep['note']}")
+        print(f"  {l:<10} T={t}: {rep.get('note', '')}")
 
     # checksum integrity
     bad = [(k, r) for k, v in cells.items() for r in v if not r.get("checksum_ok", True)]

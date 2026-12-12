@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FastAlloc-rs benchmark verdict tool (port of benchmarks/benchsuite/bench_compare.py).
+"""FastAlloc-rs benchmark verdict tool (port of the C++ benchmarks/benchsuite/bench_compare.py).
 
 Runs the bench_suite matrix (11 workloads x threads x allocators, one
 allocator per process, median of N reps, checksum-guarded) plus the memory
@@ -12,13 +12,18 @@ multiplier for every cell and writes:
 
 Usage:
     python3 bench_compare.py [--workloads tiny,churn,...] [--threads 1,2,4]
-                             [--reps 5] [--quick] [--bins BIN] [--out DIR]
+                             [--reps 5] [--quick] [--bin BIN] [--out DIR]
+                             [--allocs fast,glibc,jemalloc,mimalloc]
 
 Allocator modes (one per process, like the C++ tool):
     fast        - bench_suite --alloc fast
     glibc       - bench_suite --alloc std           (no preload)
     jemalloc    - bench_suite --alloc std  + LD_PRELOAD=libjemalloc.so.2
     mimalloc    - bench_suite --alloc std  + LD_PRELOAD=libmimalloc.so
+
+An LD_PRELOAD allocator whose shared library is not installed is skipped
+with a warning (it gets no column; the report says so) instead of aborting
+the whole matrix before any report is written.
 """
 
 import argparse
@@ -87,31 +92,35 @@ ALL_WORKLOADS = [
 # accounting report, not a throughput cell).
 THROUGHPUT_WORKLOADS = [w for w in ALL_WORKLOADS if w != "overhead"]
 
+# LD_PRELOAD candidates, probed in this order (the same names the distro
+# packages and the mimalloc CI build install).
+PRELOAD_PROBES = {
+    "jemalloc": ("libjemalloc.so.2", "libjemalloc.so"),
+    "mimalloc": ("libmimalloc.so.2", "libmimalloc.so"),
+}
 
-def detect_preload(name: str, env, bin_path: Path):
-    """Detect an LD_PRELOAD-able allocator and return (label, env)."""
-    probes = {
-        "jemalloc": ("libjemalloc.so.2", "libjemalloc.so"),
-        "mimalloc": ("libmimalloc.so.2", "libmimalloc.so"),
-    }
-    if name not in probes:
+
+def detect_preload(name: str, env):
+    """Detect an LD_PRELOAD-able allocator and return (label, env).
+
+    Returns (None, None) when the shared library is not installed; the
+    caller then skips the allocator instead of aborting the whole run.
+    """
+    if name not in PRELOAD_PROBES:
         return name, env
-    for so in probes[name]:
+    for so in PRELOAD_PROBES[name]:
         found = shutil.which(so) or (Path("/lib/x86_64-linux-gnu") / so)
         if os.path.exists(found):
             env = dict(env)
             env["LD_PRELOAD"] = str(found)
             return name, env
-    sys.exit(f"error: {name} requested but not found on this system")
+    return None, None
 
 
 def run_cell(alloc: str, workload: str, threads: int, reps: int, quick: bool,
-             jsonl_path: Path, seed: int) -> dict:
+             jsonl_path: Path, seed: int, env: dict) -> dict:
     """Run one (allocator, workload, threads) cell; returns the median record."""
-    env = dict(os.environ)
     label = "FastAlloc-rs" if alloc == "fast" else alloc
-    if alloc != "fast":
-        label, env = detect_preload(alloc, env, BENCH_SUITE)
     args = [
         str(BENCH_SUITE),
         "--alloc", "fast" if alloc == "fast" else "std",
@@ -159,13 +168,13 @@ def median_ns_per_op(cell: dict) -> float:
     return statistics.median(vals)
 
 
-def verdict(fast: float, other: float) -> str:
+def verdict(fast: float, other: float, other_name: str) -> str:
     """Exact multiplier verdict: 'FastAlloc wins by Nx' / '<name> wins by Nx' / tie."""
     if fast == other:
         return "tie"
     if fast < other:
         return f"FastAlloc wins by {other / fast:.2f}x"
-    return f"std wins by {fast / other:.2f}x"
+    return f"{other_name} wins by {fast / other:.2f}x"
 
 
 def main() -> int:
@@ -197,21 +206,45 @@ def main() -> int:
     threads_list = [int(t) for t in args.threads.split(",") if t.strip()]
     allocs = [a.strip() for a in args.allocs.split(",") if a.strip()]
 
+    # Resolve the LD_PRELOAD allocators up front: a missing shared library
+    # skips that allocator (with a warning) instead of aborting the run.
+    skipped = []
+    alloc_env = {}
+    for a in allocs:
+        if a == "fast":
+            alloc_env[a] = dict(os.environ)
+            continue
+        _, env = detect_preload(a, dict(os.environ))
+        if env is None:
+            skipped.append(a)
+        else:
+            alloc_env[a] = env
+    active_allocs = [a for a in allocs if a in alloc_env]
+    if not active_allocs:
+        sys.exit("error: no usable allocator left to run")
+    other_allocs = [a for a in active_allocs if a != "fast"]
+    # The verdict column compares FastAlloc against this allocator.
+    cmp_alloc = "glibc" if "glibc" in other_allocs else (other_allocs[0] if other_allocs else None)
+    cmp_name = cmp_alloc if cmp_alloc else "n/a"
+
     print(f"bench_compare: bench_suite={BENCH_SUITE}")
     print(f"  workloads={workloads}")
-    print(f"  threads={threads_list} reps={args.reps} allocs={allocs} quick={args.quick}")
+    print(f"  threads={threads_list} reps={args.reps} allocs={active_allocs} quick={args.quick}")
+    if skipped:
+        print(f"  warning: skipping {', '.join(skipped)} "
+              "(shared library not found on this system)")
     print()
 
     # ---- run the matrix ----
     cells = {}  # (alloc, workload, threads) -> cell
-    for alloc in allocs:
+    for alloc in active_allocs:
         for workload in workloads:
             for threads in threads_list:
                 key = (alloc, workload, threads)
                 label = "FastAlloc-rs" if alloc == "fast" else alloc
                 print(f"  running {label} / {workload} / T={threads} ...", flush=True)
                 cells[key] = run_cell(alloc, workload, threads, args.reps, args.quick,
-                                      jsonl, args.seed)
+                                      jsonl, args.seed, alloc_env[alloc])
 
     # ---- verdicts ----
     lines = []
@@ -221,34 +254,42 @@ def main() -> int:
         f"_generated {data['generated']} | reps={args.reps} | quick={args.quick} "
         f"| workloads: {', '.join(workloads)}_\n"
     )
+    if skipped:
+        lines.append(f"_skipped (not installed): {', '.join(skipped)}_\n")
 
-    other_allocs = [a for a in allocs if a != "fast"]
+    # One table per workload. Every row is built strictly in header order
+    # (threads | FastAlloc | <others...> | verdict vs <name>) so each value
+    # lands under its own column and the verdict cell is always last.
+    header_cols = ["threads", "FastAlloc"] + other_allocs + [f"verdict vs {cmp_name}"]
+    sep = "|" + "---|" * len(header_cols)
+
     lines.append("\n## Throughput verdicts (median ns/op; lower is better)\n")
     win = tie = lose = 0
     for workload in workloads:
         if workload not in THROUGHPUT_WORKLOADS:
             continue
         lines.append(f"\n### {workload}\n")
-        lines.append("| threads | FastAlloc | " + " | ".join(other_allocs) + " | verdict vs glibc |")
-        lines.append("|---|---|---|" + "---|" * max(len(other_allocs) - 1, 0))
+        lines.append("| " + " | ".join(header_cols) + " |")
+        lines.append(sep)
         for threads in threads_list:
-            fast = cells.get(("fast", workload, threads))
-            if not fast:
+            fast_cell = cells.get(("fast", workload, threads))
+            if not fast_cell:
                 continue
-            fast_ns = median_ns_per_op(fast)
-            row = [f"{threads}", f"{fast_ns:.2f}"]
+            fast_ns = median_ns_per_op(fast_cell)
+            row = [str(threads), f"{fast_ns:.2f}"]
+            verdict_txt = "n/a"
             for other in other_allocs:
                 oc = cells.get((other, workload, threads))
                 row.append(f"{median_ns_per_op(oc):.2f}" if oc else "n/a")
-                if other == "glibc" and oc:
-                    v = verdict(fast_ns, median_ns_per_op(oc))
-                    row.append(v)
-                    if v.startswith("FastAlloc"):
+                if oc and other == cmp_alloc:
+                    verdict_txt = verdict(fast_ns, median_ns_per_op(oc), other)
+                    if verdict_txt.startswith("FastAlloc"):
                         win += 1
-                    elif v == "tie":
+                    elif verdict_txt == "tie":
                         tie += 1
                     else:
                         lose += 1
+            row.append(verdict_txt)
             lines.append("| " + " | ".join(row) + " |")
             data["cells"][f"{workload}/T={threads}"] = {
                 "fast_ns_per_op": fast_ns,
@@ -258,10 +299,11 @@ def main() -> int:
                     if cells.get((a, workload, threads))
                 },
             }
-    lines.append(
-        f"\n**Throughput summary: FastAlloc wins {win} cells, ties {tie}, loses {lose} "
-        f"vs glibc.**\n"
-    )
+    if cmp_alloc:
+        lines.append(
+            f"\n**Throughput summary: FastAlloc wins {win} cells, ties {tie}, "
+            f"loses {lose} vs {cmp_name}.**\n"
+        )
 
     # ---- latency percentiles (single thread) ----
     lines.append("\n## Latency percentiles (T=1, ns/op)\n")
@@ -277,7 +319,7 @@ def main() -> int:
         p999 = statistics.median([r["p999"] for r in reps if r["p999"] > 0] or [0])
         if p50 > 0:
             lines.append(f"| {workload} | {p50:.2f} | {p99:.2f} | {p999:.2f} |")
-            data["cells"][f"{workload}/T=1"].update(
+            data["cells"].setdefault(f"{workload}/T=1", {}).update(
                 {"p50": p50, "p99": p99, "p999": p999}
             )
 
@@ -288,18 +330,21 @@ def main() -> int:
         if not c:
             continue
         rec = c["record"]["reps"][-1]
-        lines.append(f"\nFastAlloc T={threads}: {rec['note']}\n")
+        lines.append(f"\nFastAlloc T={threads}: {rec.get('note', '(no note)')}\n")
         data["memory"][f"fast/T={threads}"] = rec
-    for other in other_allocs:
-        c = cells.get((other, "overhead", threads_list[0]))
-        if c:
-            rec = c["record"]["reps"][-1]
-            lines.append(f"\n{other} T={threads_list[0]}: {rec['note']}\n")
-            data["memory"][f"{other}"] = rec
+    if threads_list:
+        for other in other_allocs:
+            c = cells.get((other, "overhead", threads_list[0]))
+            if c:
+                rec = c["record"]["reps"][-1]
+                lines.append(f"\n{other} T={threads_list[0]}: {rec.get('note', '(no note)')}\n")
+                data["memory"][other] = rec
 
     # ---- memory stress benchmark ----
     lines.append("\n## Memory stress (bench_memory)\n")
     for alloc in ("fast", "glibc"):
+        if alloc not in alloc_env:
+            continue
         mode = "fast" if alloc == "fast" else "std"
         proc = subprocess.run(
             [str(BENCH_MEMORY), "--threads", "4", "--allocs", "20000",
