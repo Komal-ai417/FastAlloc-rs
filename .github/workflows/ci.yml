@@ -97,7 +97,11 @@ jobs:
         sanitizer: [address, thread]
     steps:
       - uses: actions/checkout@v4
+      # rust-src: the thread-sanitizer run builds std from source with the
+      # same instrumentation (-Zbuild-std, see the Test (thread) step).
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: Test (address)
         if: matrix.sanitizer == 'address'
         env:
@@ -105,13 +109,23 @@ jobs:
         run: >
           RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1"
           cargo test --release --no-fail-fast
+      # ThreadSanitizer: std is rebuilt with the same instrumentation
+      # (-Zbuild-std): the precompiled std's Once/mpmc internals are
+      # invisible to TSan, whose missing happens-before edges read as data
+      # races in code that uses no unsafe at all. The current nightly also
+      # denies the resulting sanitizer ABI mix outright; host artifacts
+      # (build scripts, proc macros) cannot share the rebuilt std, so they
+      # keep the precompiled one behind the ABI-mismatch allowance. The
+      # FASTALLOC_UNDER_TSAN convention (mremap fast paths off, sweep
+      # capped at 64) is the one the code and the tests already read.
       - name: Test (thread)
         if: matrix.sanitizer == 'thread'
         env:
           TSAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1
+          FASTALLOC_UNDER_TSAN: "1"
         run: >
-          RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1"
-          cargo test --release --no-fail-fast
+          RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1 -Cunsafe-allow-abi-mismatch=sanitizer"
+          cargo test --release --no-fail-fast -Zbuild-std
 
   # Fuzzing: the standalone op-interpreter campaigns (release semantics
   # and FASTALLOC_DEBUG semantics, like the C++ fuzzing job) plus the

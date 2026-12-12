@@ -63,7 +63,9 @@ mod logging {
     use std::io::Write;
     use std::sync::Mutex;
 
-    pub static G_LOG_LEVEL: AtomicI32 = AtomicI32::new(-1); // -1 = uninitialized
+    // -1 = uninitialized, -2 = this process is reading the environment for
+    // the level right now (see resolve_level), >= 0 = the level in force.
+    pub static G_LOG_LEVEL: AtomicI32 = AtomicI32::new(-1);
     static G_LOG_MUTEX: Mutex<()> = Mutex::new(());
 
     fn initial_log_level() -> i32 {
@@ -81,16 +83,64 @@ mod logging {
         }
     }
 
+    /// The log level in force, reading the environment at most once per
+    /// process.
+    ///
+    /// The level MUST be cached: log_enabled runs inside the allocation
+    /// paths, and reading the environment is not re-entrancy free. On
+    /// Windows every std::env::var call allocates (the key is encoded to
+    /// UTF-16 into a heap Vec through the global allocator), so an
+    /// uncached read inside fast_malloc re-enters fast_malloc before the
+    /// thread's cache is registered - and the re-entered call reads the
+    /// environment again, ad infinitum: a stack overflow the moment a
+    /// logging build of this allocator is installed as #[global_allocator]
+    /// (tests/test_global_allocator.rs does exactly that; the same jobs on
+    /// Linux pass because the getenv lookup there never allocates).
+    ///
+    /// The -2 claim breaks that cycle: the one thread that is reading the
+    /// environment answers the nested log_enabled of its own re-entrant
+    /// allocation with Off, without touching the environment again. Until
+    /// the real level lands, a nested call can miss a message it would
+    /// later have logged; that window is a handful of allocations long and
+    /// happens once per process.
+    fn resolve_level() -> i32 {
+        let current = G_LOG_LEVEL.load(Ordering::Relaxed);
+        if current >= 0 {
+            return current;
+        }
+        if current == -2 {
+            // A re-entrant call from inside this very initialization: the
+            // level is not known yet; Off is the quiet default.
+            return LogLevel::Off as i32;
+        }
+        match G_LOG_LEVEL.compare_exchange(-1, -2, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                let v = initial_log_level();
+                // Install the level, but never over an explicit
+                // log_set_level that raced with the environment read.
+                match G_LOG_LEVEL.compare_exchange(-2, v, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => v,
+                    Err(set) => set,
+                }
+            }
+            Err(cur) => {
+                if cur == -2 {
+                    // Another thread is mid-initialization: Off until it is
+                    // done (the next call sees the installed level).
+                    LogLevel::Off as i32
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
     pub fn log_set_level(level: LogLevel) {
         G_LOG_LEVEL.store(level as i32, Ordering::Relaxed);
     }
 
     pub fn log_get_level() -> LogLevel {
-        let mut v = G_LOG_LEVEL.load(Ordering::Relaxed);
-        if v < 0 {
-            v = initial_log_level();
-            G_LOG_LEVEL.store(v, Ordering::Relaxed);
-        }
+        let v = resolve_level();
         match v {
             0 => LogLevel::Off,
             1 => LogLevel::Error,
@@ -104,11 +154,7 @@ mod logging {
     /// Port of LogEvent(level, event, fmt, ...): the message body is
     /// formatted at the call site.
     pub fn log_event(level: LogLevel, event: &str, body: String) {
-        let mut current = G_LOG_LEVEL.load(Ordering::Relaxed);
-        if current < 0 {
-            current = initial_log_level();
-            G_LOG_LEVEL.store(current, Ordering::Relaxed);
-        }
+        let current = resolve_level();
         if (level as i32) > current {
             return;
         }
@@ -127,13 +173,13 @@ mod logging {
     }
 
     /// Fast-path gate for trace-level formatting (avoids building the String
-    /// when the level is compiled in but disabled at runtime).
+    /// when the level is compiled in but disabled at runtime). After the
+    /// one-time initialization this is a single relaxed load (see
+    /// resolve_level: the cached level keeps the allocation paths free of
+    /// environment reads, and so of the re-entrancy of their Windows
+    /// implementation).
     pub fn log_enabled(level: LogLevel) -> bool {
-        let mut current = G_LOG_LEVEL.load(Ordering::Relaxed);
-        if current < 0 {
-            current = initial_log_level();
-        }
-        (level as i32) <= current
+        (level as i32) <= resolve_level()
     }
 }
 
