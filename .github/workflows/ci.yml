@@ -116,8 +116,9 @@ jobs:
       # new nightly in between, whose precompiled std no longer linked
       # against sanitizer-instrumented code. Bump this pin deliberately,
       # as one reviewed change, not by accident at midnight.
-      - uses: dtolnay/rust-toolchain@nightly-2026-12-11
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-11
           components: rust-src
       # AddressSanitizer: std is rebuilt with the same instrumentation
       # (-Zbuild-std), exactly like the thread run below. The old shape
