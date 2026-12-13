@@ -105,21 +105,35 @@ jobs:
         sanitizer: [address, thread]
     steps:
       - uses: actions/checkout@v4
-      # rust-src: the thread-sanitizer run builds std from source with the
-      # same instrumentation (-Zbuild-std, see the Test (thread) step).
-      - uses: dtolnay/rust-toolchain@nightly
+      # rust-src: both sanitizer runs build std from source with the same
+      # instrumentation (-Zbuild-std, see the Test steps).
+      #
+      # The toolchain is PINNED, not @nightly: -Zsanitizer and -Zbuild-std
+      # ride unstable compiler internals and the moving channel broke this
+      # job twice in two days. The decisive case: the same commit passed
+      # the address run at 07:13 UTC and the SAME configuration failed 31
+      # seconds into the build at 08:15 UTC — the channel had rolled to a
+      # new nightly in between, whose precompiled std no longer linked
+      # against sanitizer-instrumented code. Bump this pin deliberately,
+      # as one reviewed change, not by accident at midnight.
+      - uses: dtolnay/rust-toolchain@nightly-2026-12-11
         with:
           components: rust-src
-      # AddressSanitizer: the instrumented crate links against the
-      # uninstrumented precompiled std — the same intentional mix the
-      # allowance below permits for the thread run's host artifacts.
+      # AddressSanitizer: std is rebuilt with the same instrumentation
+      # (-Zbuild-std), exactly like the thread run below. The old shape
+      # linked the instrumented crate against the uninstrumented
+      # precompiled std; the pinned nightly accepts that mix, but a rolled
+      # channel denied it at the first test-binary link. With std rebuilt
+      # there is no mix left to deny. Host artifacts (build scripts, proc
+      # macros) still link the precompiled std behind the ABI-mismatch
+      # allowance, as in the thread run.
       - name: Test (address)
         if: matrix.sanitizer == 'address'
         env:
           ASAN_OPTIONS: allocator_may_return_null=1:detect_leaks=1:halt_on_error=1
         run: >
           RUSTFLAGS="-Zsanitizer=address -Cdebuginfo=1 -Cunsafe-allow-abi-mismatch=sanitizer"
-          cargo test --release --no-fail-fast --tests
+          cargo test --release --no-fail-fast -Zbuild-std --tests 2>&1 | tee /tmp/san.log
       # ThreadSanitizer: std is rebuilt with the same instrumentation
       # (-Zbuild-std): the precompiled std's Once/mpmc internals are
       # invisible to TSan, whose missing happens-before edges read as data
@@ -136,7 +150,29 @@ jobs:
           FASTALLOC_UNDER_TSAN: "1"
         run: >
           RUSTFLAGS="-Zsanitizer=thread -Cdebuginfo=1 -Cunsafe-allow-abi-mismatch=sanitizer"
-          cargo test --release --no-fail-fast -Zbuild-std --tests
+          cargo test --release --no-fail-fast -Zbuild-std --tests 2>&1 | tee /tmp/san.log
+      # A sanitizer failure's real reason lives in the raw log, which the
+      # checks API does not expose: re-emit the first failing lines as
+      # annotations (what the commit page and anonymous API readers see)
+      # and put the tail into the run's summary page.
+      - name: Surface sanitizer failure details
+        if: failure()
+        run: |
+          if [ -s /tmp/san.log ]; then
+            grep -nE '^error(\[E[0-9]+\])?:|panicked|FAILED|AddressSanitizer|ThreadSanitizer|LeakSanitizer|^failures:' /tmp/san.log \
+              | grep -v '0 failed' | head -20 > /tmp/san_errs.txt || true
+            while IFS= read -r line; do
+              line="${line//%/%25}"
+              printf '::error::%s\n' "$line"
+            done < /tmp/san_errs.txt
+            {
+              echo "# sanitizer-${{ matrix.sanitizer }}: failing lines"
+              echo ''
+              echo '```'
+              tail -40 /tmp/san.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Fuzzing: the standalone op-interpreter campaigns (release semantics
   # and FASTALLOC_DEBUG semantics, like the C++ fuzzing job) plus the
@@ -388,7 +424,9 @@ jobs:
   # for allocator-vs-allocator comparisons. Runs on every push to main and
   # on manual dispatch (not on PRs, which run the std+fast sweep of the
   # benchmarks job above). mimalloc is BUILT here from a pinned tag (shared
-  # library), so the column is present whenever the build succeeds.
+  # library) and installed into a job-owned prefix, so the column is
+  # present whenever the build succeeds — and the job goes red, instead
+  # of silently dropping the column, when it does not.
   # Results on shared runners are noise-prone: treat them as smoke and
   # regression data, not as publishable numbers.
   benchmark-matrix:
@@ -406,7 +444,6 @@ jobs:
           sudo apt-get install -y libjemalloc2 \
             || (sleep 10 && sudo apt-get install -y libjemalloc2)
       - name: Build mimalloc (pinned v3.6.1, preloadable shared lib)
-        continue-on-error: true
         run: |
           set -e
           git clone --depth 1 --branch v3.6.1 https://github.com/microsoft/mimalloc /tmp/mimalloc
@@ -414,17 +451,32 @@ jobs:
             -DMI_BUILD_SHARED=ON -DMI_BUILD_STATIC=OFF \
             -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF
           cmake --build /tmp/mimalloc/build --parallel
-          # bench_compare.py probes for libmimalloc.so.2 / libmimalloc.so in
-          # /lib/x86_64-linux-gnu (the same names the distro packages use).
-          for f in /tmp/mimalloc/build/libmimalloc.so*; do
-            sudo cp "$f" "/lib/x86_64-linux-gnu/$(basename "$f")"
+          # Install into a directory the job owns — no sudo, no writes into
+          # /lib or /usr/lib, no assumptions about the runner image layout.
+          # (The old step copied into /lib/x86_64-linux-gnu and created the
+          # libmimalloc.so.2 alias through an ls|grep|head pipeline whose
+          # substitution came out EMPTY whenever every glob match contained
+          # ".so." — head exits 0 on empty input, so the || fallback never
+          # ran. `ln -s "" dest` fails with ENOENT, the step failed, and
+          # continue-on-error hid it; the matrix then ran without the
+          # alias.)
+          cmake --install /tmp/mimalloc/build --prefix "$RUNNER_TEMP/mi"
+          MI_LIB="$(dirname "$(find "$RUNNER_TEMP/mi" -name 'libmimalloc.so*' | sort | head -1)")"
+          # Whatever soname the pinned mimalloc uses (v3 installs
+          # libmimalloc.so.3*), make every name bench_compare.py probes
+          # resolve to the real file. `sort -V` puts the highest version
+          # last, which is the real file of the install's symlink chain.
+          real="$(cd "$MI_LIB" && ls libmimalloc.so* | sort -V | tail -1)"
+          for alias in libmimalloc.so libmimalloc.so.2 libmimalloc.so.3; do
+            if [ ! -e "$MI_LIB/$alias" ]; then
+              ln -s "$real" "$MI_LIB/$alias"
+            fi
           done
-          if [ ! -e /lib/x86_64-linux-gnu/libmimalloc.so.2 ]; then
-            sudo ln -s "$(ls /lib/x86_64-linux-gnu/libmimalloc.so.* | grep -v '\.so\.' | head -1 || ls /lib/x86_64-linux-gnu/libmimalloc.so* | head -1)" /lib/x86_64-linux-gnu/libmimalloc.so.2
-          fi
-          if [ ! -e /lib/x86_64-linux-gnu/libmimalloc.so ]; then
-            sudo ln -s /lib/x86_64-linux-gnu/libmimalloc.so.2 /lib/x86_64-linux-gnu/libmimalloc.so
-          fi
+          ls -l "$MI_LIB"
+          # bench_compare.py probes BENCH_LIB_DIR first; LD_LIBRARY_PATH
+          # keeps the prefix visible to the preloaded library itself.
+          echo "BENCH_LIB_DIR=$MI_LIB" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$MI_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Build bench_suite + bench_memory
         run: cargo build --release --bin bench_suite --bin bench_memory
       - name: Run full cross-allocator matrix

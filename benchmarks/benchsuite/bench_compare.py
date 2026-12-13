@@ -92,12 +92,36 @@ ALL_WORKLOADS = [
 # accounting report, not a throughput cell).
 THROUGHPUT_WORKLOADS = [w for w in ALL_WORKLOADS if w != "overhead"]
 
-# LD_PRELOAD candidates, probed in this order (the same names the distro
-# packages and the mimalloc CI build install).
+# LD_PRELOAD candidates, probed in this order. mimalloc v2 and the
+# distro packages install a libmimalloc.so.2 soname, v3 installs
+# libmimalloc.so.3, and the CI benchmark-matrix build provides all three
+# names in its install prefix.
 PRELOAD_PROBES = {
     "jemalloc": ("libjemalloc.so.2", "libjemalloc.so"),
-    "mimalloc": ("libmimalloc.so.2", "libmimalloc.so"),
+    "mimalloc": ("libmimalloc.so.2", "libmimalloc.so.3", "libmimalloc.so"),
 }
+
+
+def _probe_dirs():
+    """Directories the probe names are looked up in, most specific first.
+
+    BENCH_LIB_DIR (the CI benchmark-matrix job sets it to its mimalloc
+    install prefix) wins over the system directories so the run never
+    depends on how the runner image lays out /lib.
+    """
+    dirs = []
+    bench_dir = os.environ.get("BENCH_LIB_DIR")
+    if bench_dir:
+        dirs.append(Path(bench_dir))
+    dirs.extend(
+        [
+            Path("/lib/x86_64-linux-gnu"),
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/usr/local/lib"),
+            Path("/usr/lib"),
+        ]
+    )
+    return dirs
 
 
 def detect_preload(name: str, env):
@@ -109,8 +133,13 @@ def detect_preload(name: str, env):
     if name not in PRELOAD_PROBES:
         return name, env
     for so in PRELOAD_PROBES[name]:
-        found = shutil.which(so) or (Path("/lib/x86_64-linux-gnu") / so)
-        if os.path.exists(found):
+        found = shutil.which(so)
+        if not found:
+            for d in _probe_dirs():
+                if (d / so).exists():
+                    found = d / so
+                    break
+        if found:
             env = dict(env)
             env["LD_PRELOAD"] = str(found)
             return name, env
